@@ -59,3 +59,23 @@ jobs:
           npm run test:bun
           cd "$CONSUMER"
           bun test ./adapter.test.mjs ./exports.test.mjs ./web.test.mjs
+
+  status:
+    name: Build and Test
+    if: always()
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm exec -- eslint src

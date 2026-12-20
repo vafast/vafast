@@ -1367,7 +1367,7 @@ npm test
 
 ## 🚀 发布流程
 
-在主分支提交功能改动后，用 `npm version patch --no-git-tag-version` 或明确的版本号更新包和锁文件，提交并推送到 main。运行 `npm run release` 推送与 package.json 一致的版本标签。GitHub Actions 校验版本、构建和测试，通过 npm Trusted Publishing 发布，回装验证后自动更新 CHANGELOG.md 和 GitHub Release。版本标签发布失败可在 Actions 中重跑。
+在包含完整 Git 历史和标签的分支上，先提交功能改动，再运行 `npm version patch --no-git-tag-version` 或指定明确的版本号。核对自动生成的 CHANGELOG.md，与包和锁文件一起提交，通过检查后合入 main。在更新后的 main 上运行 `npm run release` 推送与 package.json 一致的版本标签。GitHub Actions 校验版本、构建和测试，通过 npm Trusted Publishing 发布，回装验证后自动更新 CHANGELOG.md 和 GitHub Release。版本标签发布失败可在 Actions 中重跑。
 
 **Commit 规范（用于生成 changelog）：**
 
