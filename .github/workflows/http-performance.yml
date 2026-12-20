@@ -1,0 +1,48 @@
+name: HTTP performance
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'benchmarks/**'
+      - 'package*.json'
+      - '.github/workflows/http-performance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.5.0'
+      - run: sudo apt-get update && sudo apt-get install -y wrk
+      - run: npm ci && npm run build && npm run bench:check
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+          path: .bench-base
+          persist-credentials: false
+      - run: npm ci && npm run build
+        working-directory: .bench-base
+      - name: Run comparable HTTP workloads sequentially
+        env:
+          BENCH_OUTPUT: http-performance.jsonl
+        run: |
+          for runtime in node bun; do
+            base=$(cd .bench-base && "$runtime" -p "require.resolve('vafast')")
+            node benchmarks/macro/serve-regression.mjs "$runtime" "$base"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: http-performance
+          path: http-performance.jsonl

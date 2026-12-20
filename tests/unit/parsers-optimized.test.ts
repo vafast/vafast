@@ -153,135 +153,38 @@ describe("请求解析器优化测试", () => {
     });
   });
 
-  // 性能测试在不同环境下结果不稳定，跳过自动化测试
-  describe.skip("性能对比测试", () => {
-    it("parseQuery vs parseQueryFast 性能对比", () => {
-      const iterations = 10000;
-      const url =
-        "http://localhost/test?name=john&age=30&city=beijing&active=true";
-
-      // parseQuery 测试
-      const start1 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request(url);
-        parseQuery(req);
-      }
-      const end1 = performance.now();
-
-      // parseQueryFast 测试
-      const start2 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request(url);
-        parseQueryFast(req);
-      }
-      const end2 = performance.now();
-
-      const time1 = end1 - start1;
-      const time2 = end2 - start2;
-      const speedup = (time1 / time2).toFixed(2);
-
-      console.log(
-        `\n========== Query 解析性能对比 (${iterations} 次) ==========`,
-      );
-      console.log(
-        `parseQuery:     ${time1.toFixed(2)}ms (${(time1 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(
-        `parseQueryFast: ${time2.toFixed(2)}ms (${(time2 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(`快了 ${speedup}x`);
-      console.log(`================================================\n`);
-
-      expect(time2).toBeLessThan(time1 * 1.5); // 允许波动
+  describe("简单输入的解析结果一致性", () => {
+    // 基准计时在 benchmarks/micro/parsers.bench.ts 中执行。只比较两种解析器都支持的简单输入。
+    const queryRequest = new Request(
+      "http://localhost/test?name=john&age=30&city=beijing&active=true",
+    );
+    const cookieRequest = new Request("http://localhost/test", {
+      headers: {
+        Cookie: "session=abc123; user=john; token=xyz789; lang=zh-CN; theme=dark",
+      },
     });
 
-    it("parseCookies vs parseCookiesFast 性能对比", () => {
-      const iterations = 10000;
-      const cookieHeader =
-        "session=abc123; user=john; token=xyz789; lang=zh-CN; theme=dark";
-
-      // parseCookies 测试
-      const start1 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request("http://localhost/test", {
-          headers: { Cookie: cookieHeader },
-        });
-        parseCookies(req);
-      }
-      const end1 = performance.now();
-
-      // parseCookiesFast 测试
-      const start2 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request("http://localhost/test", {
-          headers: { Cookie: cookieHeader },
-        });
-        parseCookiesFast(req);
-      }
-      const end2 = performance.now();
-
-      const time1 = end1 - start1;
-      const time2 = end2 - start2;
-      const speedup = (time1 / time2).toFixed(2);
-
-      console.log(
-        `\n========== Cookie 解析性能对比 (${iterations} 次) ==========`,
-      );
-      console.log(
-        `parseCookies:     ${time1.toFixed(2)}ms (${(time1 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(
-        `parseCookiesFast: ${time2.toFixed(2)}ms (${(time2 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(`快了 ${speedup}x`);
-      console.log(`================================================\n`);
-
-      expect(time2).toBeLessThan(time1 * 1.5);
+    it("parseQuery vs parseQueryFast 结果一致", () => {
+      const query = { name: "john", age: "30", city: "beijing", active: "true" };
+      expect(parseQuery(queryRequest)).toEqual(query);
+      expect(parseQueryFast(queryRequest)).toEqual(query);
     });
 
-    it("getCookie vs parseCookies 单值获取性能对比", () => {
-      const iterations = 10000;
-      const cookieHeader =
-        "session=abc123; user=john; token=xyz789; lang=zh-CN; theme=dark";
+    it("parseCookies vs parseCookiesFast 结果一致", () => {
+      const cookies = {
+        session: "abc123",
+        user: "john",
+        token: "xyz789",
+        lang: "zh-CN",
+        theme: "dark",
+      };
+      expect(parseCookies(cookieRequest)).toEqual(cookies);
+      expect(parseCookiesFast(cookieRequest)).toEqual(cookies);
+    });
 
-      // parseCookies + 取值 测试
-      const start1 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request("http://localhost/test", {
-          headers: { Cookie: cookieHeader },
-        });
-        const cookies = parseCookies(req);
-        const _ = cookies.token;
-      }
-      const end1 = performance.now();
-
-      // getCookie 测试
-      const start2 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        const req = new Request("http://localhost/test", {
-          headers: { Cookie: cookieHeader },
-        });
-        getCookie(req, "token");
-      }
-      const end2 = performance.now();
-
-      const time1 = end1 - start1;
-      const time2 = end2 - start2;
-      const speedup = (time1 / time2).toFixed(2);
-
-      console.log(
-        `\n========== 单个 Cookie 获取性能对比 (${iterations} 次) ==========`,
-      );
-      console.log(
-        `parseCookies + 取值: ${time1.toFixed(2)}ms (${(time1 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(
-        `getCookie:           ${time2.toFixed(2)}ms (${(time2 / iterations).toFixed(3)}ms/次)`,
-      );
-      console.log(`快了 ${speedup}x`);
-      console.log(`================================================\n`);
-
-      expect(time2).toBeLessThan(time1 * 1.5);
+    it("getCookie vs parseCookies 单值获取结果一致", () => {
+      expect(parseCookies(cookieRequest).token).toBe("xyz789");
+      expect(getCookie(cookieRequest, "token")).toBe("xyz789");
     });
   });
 });

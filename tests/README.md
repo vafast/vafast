@@ -18,8 +18,8 @@ tests/
 │   ├── nested-routes.test.ts
 │   └── ...
 ├── integration/         # 集成测试
-│   ├── test-dynamic-routes.ts
-│   ├── test-route-conflicts.ts
+│   ├── dynamic-routes.test.ts
+│   ├── route-conflicts.test.ts
 │   └── ...
 ├── core/               # 核心功能测试
 │   ├── factory-routes.test.ts
@@ -35,8 +35,17 @@ tests/
 ## 运行测试
 
 ```bash
-# 运行所有测试
+# 严格检查框架源码及测试文件（包括 expectTypeOf）
+npm run type-check
+
+# 运行单元测试和集成测试，每个用例至少执行一次断言
 npm test
+
+# 验证构建产物、严格类型及 HTTP 生命周期（Node 22+）
+npm run build && npm run test:package
+
+# 用 Bun 运行完整 Vitest 套件和构建后的 HTTP、流式测试
+npm run test:bun
 
 # 运行特定测试文件
 npm test tests/unit/server/server.test.ts
@@ -47,6 +56,37 @@ npm test --match "Server"
 # 监听模式
 npm test --watch
 ```
+
+在真实 HTTP 端口上，`tests/runtime/adapter.test.mjs` 会中断定长和分块上传，检查取消信号和请求体读取结果。下载测试会暂停读取、逐字节核对 16 MiB 二进制流，并在另一次下载中提前断开，确认服务端收到取消通知。
+
+## 已安装中间件联测
+
+[installed.mjs](ecosystem/installed.mjs) 用真实 npm 包和本地 HTTP 端口检查身份传递、权限拒绝、跨域预检、限流、请求 ID、日志和 Webhook。身份验证使用测试客户端，日志发往本机端口，Webhook 只查询内存中的订阅。限流联测分别关闭和开启代理信任，在真实端口上更换转发头并核对限流键与 429。测试目录应与框架仓库隔离，确保插件和测试使用同一个 Vafast 实例。
+
+并发用例给两个应用注册相同路径，分别配置写入权限和日志开关。同时发送 64 个请求，再重放两个已用过的限流键。逐次核对 200、401、403、429、跨域响应头、请求 ID、身份和日志归属。
+
+在仓库根目录执行以下命令。只需在有权限读取这些包的环境安装，框架的生产依赖不变。
+
+```sh
+npm run build
+consumer=$(mktemp -d)
+npm pack --pack-destination "$consumer"
+cp tests/ecosystem/installed.mjs "$consumer/"
+(
+  cd "$consumer" || exit 1
+  echo '{"private":true,"type":"module"}' > package.json
+  npm install --ignore-scripts --no-audit --no-fund ./vafast-*.tgz \
+    @vafast/auth-middleware@0.5.2 @vafast/permission@0.1.3 @vafast/cors@0.1.5 \
+    @vafast/request-id@0.1.2 @vafast/request-logger@0.5.0 @vafast/logger@0.2.11 \
+    @vafast/rate-limit@0.0.12 @vafast/webhook@0.1.8
+  node --test installed.mjs
+  bun test ./installed.mjs
+)
+```
+
+旧版组合将 cors、request-id、logger 分别替换为 0.1.3、0.1.1、0.2.10。Query 和 Cookie 的等价性断言由 Vitest 执行，计时结果独立见 `npm run bench`。
+
+候选中间件额外检查默认 IP 策略、日志上报、Webhook 签名和无 Node 环境，见[运行方法和验证结果](./ecosystem/README.md)。
 
 ## 测试规范
 

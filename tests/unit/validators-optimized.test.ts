@@ -3,7 +3,8 @@
  * 测试缓存机制和性能
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { TypeCompiler } from "@sinclair/typebox/compiler";
 import { Type } from "@sinclair/typebox";
 import {
   validateSchema,
@@ -126,14 +127,24 @@ describe("优化后的验证器测试", () => {
 
   describe("precompileSchemas - 预编译", () => {
     it("应该预编译多个 Schema", () => {
-      // 不应该抛出错误
-      expect(() => {
-        precompileSchemas([UserSchema, ProductSchema]);
-      }).not.toThrow();
+      // 使用全新对象，避免前面用例已填充 WeakMap。
+      const body = Type.Object({ user: UserSchema });
+      const query = Type.Object({ product: ProductSchema });
+      const compile = vi.spyOn(TypeCompiler, "Compile");
+      try {
+        precompileSchemas({ body, query });
+        expect(compile).toHaveBeenCalledWith(body);
+        expect(compile).toHaveBeenCalledWith(query);
+        validateFast(body, {});
+        validateFast(query, {});
+        expect(compile).toHaveBeenCalledTimes(2);
+      } finally {
+        compile.mockRestore();
+      }
     });
 
     it("预编译后的验证应该正常工作", () => {
-      precompileSchemas([UserSchema]);
+      precompileSchemas({ body: UserSchema });
 
       const result = validateSchema(UserSchema, {
         id: 1,

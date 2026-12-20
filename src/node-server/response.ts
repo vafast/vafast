@@ -1,3 +1,4 @@
+import { smallBody } from "../utils/small-response";
 /**
  * 优化的 Response 写入
  * 流式写入，避免内存拷贝
@@ -5,29 +6,15 @@
 
 import type { ServerResponse } from "node:http";
 
-/**
- * 构建 Node.js 响应头
- * 处理 set-cookie 多值情况
- */
-function buildOutgoingHeaders(
-  headers: Headers,
-): Record<string, string | string[]> {
-  const result: Record<string, string | string[]> = {};
-  const cookies: string[] = [];
-
-  headers.forEach((value, key) => {
-    if (key === "set-cookie") {
-      cookies.push(value);
-    } else {
-      result[key] = value;
-    }
+/** Write the final headers once, preserving distinct Set-Cookie fields. */
+function writeHeaders(response: Response, outgoing: ServerResponse) {
+  outgoing.statusCode = response.status;
+  let cookies: string[] | undefined;
+  response.headers.forEach((value, name) => {
+    if (name === "set-cookie") (cookies ??= []).push(value);
+    else outgoing.setHeader(name, value);
   });
-
-  if (cookies.length > 0) {
-    result["set-cookie"] = cookies;
-  }
-
-  return result;
+  if (cookies) outgoing.setHeader("set-cookie", cookies);
 }
 
 /**
@@ -39,24 +26,28 @@ async function writeBodyStream(
   outgoing: ServerResponse,
 ): Promise<void> {
   const reader = body.getReader();
-
+  let resume: (() => void) | undefined;
+  const onClose = () => {
+    resume?.();
+    void reader.cancel().catch(() => {});
+  };
+  outgoing.once("close", onClose);
   try {
-    while (true) {
+    while (!outgoing.destroyed) {
       const { done, value } = await reader.read();
-
-      if (done) {
-        break;
-      }
-
-      // 背压处理：如果写入返回 false，等待 drain 事件
-      const canContinue = outgoing.write(value);
-      if (!canContinue) {
+      if (done || outgoing.destroyed) break;
+      if (!outgoing.write(value)) {
+        // 断开连接后不再有 drain，close 也必须唤醒等待方。
         await new Promise<void>((resolve) => {
+          resume = resolve;
           outgoing.once("drain", resolve);
         });
+        outgoing.off("drain", resume!);
+        resume = undefined;
       }
     }
   } finally {
+    outgoing.off("close", onClose);
     reader.releaseLock();
   }
 }
@@ -69,15 +60,7 @@ export async function writeResponse(
   response: Response,
   outgoing: ServerResponse,
 ): Promise<void> {
-  // 设置状态码
-  outgoing.statusCode = response.status;
-
-  // 设置响应头
-  const headers = buildOutgoingHeaders(response.headers);
-  for (const [key, value] of Object.entries(headers)) {
-    outgoing.setHeader(key, value);
-  }
-
+  writeHeaders(response, outgoing);
   const body = response.body;
 
   // 无 body 的情况
@@ -86,10 +69,19 @@ export async function writeResponse(
     return;
   }
 
+  const text = smallBody(response, body);
+  if (text !== undefined) {
+    // Mark the original body consumed. Don't await cancel on a cloned tee:
+    // that can wait forever for the other branch to finish.
+    void body.cancel().catch(() => {});
+    outgoing.end(text);
+    return;
+  }
+
   // 流式写入 body
   try {
     await writeBodyStream(body, outgoing);
-    outgoing.end();
+    if (!outgoing.destroyed) outgoing.end();
   } catch (error) {
     // 处理客户端提前断开等情况
     if (!outgoing.destroyed) {
@@ -108,13 +100,7 @@ export async function writeResponseSimple(
   response: Response,
   outgoing: ServerResponse,
 ): Promise<void> {
-  outgoing.statusCode = response.status;
-
-  const headers = buildOutgoingHeaders(response.headers);
-  for (const [key, value] of Object.entries(headers)) {
-    outgoing.setHeader(key, value);
-  }
-
+  writeHeaders(response, outgoing);
   const body = response.body;
   if (!body) {
     outgoing.end();

@@ -1,15 +1,8 @@
-/**
- * 统一的 serve 函数
- * 使用 Node.js 原生 http 模块，兼容 Bun 和 Node.js
- *
- * 基准测试结果（Bun 环境）：
- * - Bun.serve: 35,422 req/s
- * - node:http: 38,075 req/s
- *
- * node:http 在 Bun 下性能甚至更好，无需使用 Bun API
- */
+import { serve as serveNode } from "./node-server/serve";
+import { serve as serveBun } from "./bun-server/serve";
+import type { Runtime } from "./bun-server/runtime";
 
-export { serve, createAdaptorServer } from "./node-server/serve";
+export { createAdaptorServer } from "./node-server/serve";
 export type {
   ServeOptions,
   ServeResult,
@@ -18,3 +11,8 @@ export type {
   RequestTimeoutOptions,
   TrustProxyOption,
 } from "./node-server/serve";
+
+// Only the default entry needs detection. Resolve once for legacy loaders.
+const bun = (globalThis as { Bun?: Runtime }).Bun;
+export const serve: typeof serveNode =
+  bun?.serve && process.versions.bun ? serveBun : serveNode;

@@ -1,4 +1,5 @@
 // src/parsers.ts
+import { VafastError } from "../middleware";
 import qs from "qs";
 import cookie from "cookie";
 
@@ -36,15 +37,33 @@ export async function parseBody(req: Request): Promise<unknown> {
     return null;
   }
 
-  const contentType = req.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    return await req.json();
+  return readBody(req, req.headers.get("content-type") ?? "", false);
+}
+
+/** HTTP and SSE use the existing header snapshot and map JSON syntax errors to 400. */
+export function parseRouteBody(req: Request, type = ""): Promise<unknown> {
+  return readBody(req, type, true);
+}
+
+async function readBody(req: Request, type: string, route: boolean): Promise<unknown> {
+  // parseBody is a public low-level helper. Preserve its original media-type
+  // detection and native JSON errors for middleware calling it directly.
+  const media = type.split(";", 1)[0].trim().toLowerCase();
+  if (route && (media === "application/json" || media === "application/json-patch+json")) {
+    const raw = await req.text();
+    if (!raw.length) return undefined;
+    try {
+      return JSON.parse(raw);
+    } catch (cause) {
+      throw new VafastError("Invalid JSON body", { status: 400, expose: true, cause });
+    }
   }
-  if (contentType.includes("application/x-www-form-urlencoded")) {
+  if (type.includes("application/json")) return req.json();
+  if (type.includes("application/x-www-form-urlencoded")) {
     const text = await req.text();
     return Object.fromEntries(new URLSearchParams(text));
   }
-  if (contentType.includes("multipart/form-data")) {
+  if (/^multipart\/form-data(?:\s*;|$)/i.test(type)) {
     return await parseMultipartFormData(req);
   }
   return await req.text(); // fallback
@@ -55,7 +74,15 @@ export async function parseBody(req: Request): Promise<unknown> {
  * 支持文件上传和普通表单字段
  */
 async function parseMultipartFormData(req: Request): Promise<FormData> {
-  const formData = await req.formData();
+  const formData = await req.formData().catch((error: unknown) => {
+    // Only classify decoder errors. Preserve cancellation, size errors and
+    // failures reading already-consumed or locked streams.
+    if (req.signal.aborted) throw req.signal.reason;
+    if (error instanceof TypeError && /form.?data|multipart|boundary/i.test(error.message)) {
+      throw new VafastError("Invalid multipart body", { status: 400, expose: true, cause: error });
+    }
+    throw error;
+  });
   const result: FormData = {
     fields: {},
     files: {},
@@ -230,7 +257,11 @@ export function getHeader(req: Request, name: string): string | null {
 
 /** 使用cookie库解析Cookie，保证可靠性 */
 export function parseCookies(req: Request): Record<string, string> {
-  const cookieHeader = req.headers.get("cookie");
+  return parseCookieHeader(req.headers.get("cookie"));
+}
+
+/** @internal Parse a snapshot, even if the handler changes req.headers. */
+export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
   if (!cookieHeader) return {};
 
   try {

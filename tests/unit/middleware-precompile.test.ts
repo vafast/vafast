@@ -142,3 +142,33 @@ describe("中间件功能测试", () => {
     });
   });
 });
+
+it("keeps compiled middleware isolated across requests and refreshes it after use/addRoute", async () => {
+  const trace: Middleware = async (req, next) => {
+    const response = await next();
+    response.headers.append("x-trace", "route");
+    return response;
+  };
+  const routes = defineRoutes([
+    { method: "GET", path: "/old/:id", middleware: [trace], handler: ({params}) => params.id },
+    { method: "GET", path: "/new/:id", middleware: [trace], handler: ({params}) => params.id },
+    { method: "GET", path: "/batch/:id", middleware: [trace], handler: ({params}) => params.id },
+  ]);
+  const server = new Server([routes[0]]);
+  const call = (url: string) => server.fetch(new Request("http://localhost/" + url));
+  const before = call("old/first");
+  server.use(async (_, next) => {
+    await Promise.resolve();
+    const res = await next();
+    res.headers.append("x-trace", "global");
+    return res;
+  });
+  server.addRoute(routes[1]);
+  server.addRoutes([routes[2]]);
+  expect((await before).headers.get("x-trace")).toBe("route");
+  await Promise.all(Array.from({ length: 90 }, async (_, i) => {
+    const res = await call(["old", "new", "batch"][i % 3] + "/" + i);
+    expect(await res.text()).toBe(String(i));
+    expect(res.headers.get("x-trace")).toBe("route, global");
+  }));
+});

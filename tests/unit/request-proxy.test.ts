@@ -7,6 +7,9 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { serve } from "../../src/node-server/serve";
+import { createProxyRequest } from "../../src/node-server/request";
+import type { IncomingMessage } from "node:http";
+import type { VafastRequest } from "../../src/types";
 import type { ServeResult } from "../../src/node-server/serve";
 
 describe("Request 代理 body 方法防御", () => {
@@ -289,32 +292,107 @@ describe("Request 代理 body 方法防御", () => {
       expect(jsonResult).toEqual({ id: 123, reason: "not needed" });
     });
 
-    it("OPTIONS 请求应该返回空 body（与 GET 类似处理）", async () => {
+    it("空 OPTIONS 请求应保留标准 text() 和 json() 行为", async () => {
       const port = 19112;
-      let jsonResult: unknown;
-
       serverResult = serve({
         fetch: async (req) => {
-          // OPTIONS 请求通常不带 body，但某些 CORS 预检请求可能带
-          // 框架对 OPTIONS 的处理应该类似 GET
-          if (req.method === "OPTIONS") {
-            jsonResult = await req.json();
+          const body = await req.clone().text();
+          try {
+            return Response.json({ body, json: await req.json() });
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            return Response.json({ method: req.method, body, error: error.name });
           }
-          return new Response("OK");
         },
         port,
       });
 
-      await fetch(`http://localhost:${port}/`, {
+      const response = await fetch(`http://localhost:${port}/`, {
         method: "OPTIONS",
         headers: { "Content-Type": "application/json" },
       });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        method: "OPTIONS",
+        body: "",
+        error: "SyntaxError",
+      });
+    });
 
-      // OPTIONS 请求可能有 body 也可能没有，这里测试无 body 情况
-      // 如果框架对 OPTIONS 特殊处理为返回 null，则期望 null
-      // 如果不特殊处理，可能返回解析错误或空对象
-      // 当前实现：OPTIONS 不在 GET/HEAD 列表中，所以会尝试解析
-      // 这是合理的，因为 OPTIONS 请求可能包含 body
+    it("带 JSON 的 OPTIONS 请求应保留请求体", async () => {
+      const port = 19112;
+      serverResult = serve({
+        fetch: async (req) => Response.json(await req.json()),
+        port,
+      });
+
+      const response = await fetch(`http://localhost:${port}/`, {
+        method: "OPTIONS",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value: 42 }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ value: 42 });
     });
   });
 });
+
+describe("Node 客户端地址快照", () => {
+  function incoming(remoteAddress?: string) {
+    return {
+      method: "GET",
+      url: "/",
+      socket: { remoteAddress },
+      headers: { host: "localhost", "x-forwarded-for": "192.0.2.1, 192.0.2.2" },
+    };
+  }
+
+  function proxy(input: ReturnType<typeof incoming>, trustProxy = false) {
+    return createProxyRequest(input as unknown as IncomingMessage, "localhost", {
+      trustProxy,
+    }) as VafastRequest;
+  }
+
+  it("首次读取前连接关闭或请求被冻结，仍使用接收请求时的地址", () => {
+    const input = incoming("127.0.0.1");
+    const request = Object.freeze(proxy(input));
+    input.socket.remoteAddress = undefined;
+    expect(request.ip).toBe("127.0.0.1");
+    expect(request.ips).toEqual(["127.0.0.1"]);
+    expect(request.ips).toBe(request.ips);
+    expect(proxy(incoming()).ips).toEqual([""]);
+  });
+
+  it("修改代理链不会改变 ip 或其他请求的地址", () => {
+    const input = incoming("::1");
+    const first = proxy(input);
+    const second = proxy(input);
+    first.ips[0] = "changed";
+    expect(first.ip).toBe("::1");
+    expect(first.ips).toEqual(["changed"]);
+    expect(second.ips).toEqual(["::1"]);
+  });
+
+  it("信任代理时保留原始转发链，不延后读取可变请求头", () => {
+    const input = incoming("127.0.0.1");
+    const request = proxy(input, true);
+    input.headers["x-forwarded-for"] = "192.0.2.3";
+    expect(request.ips).toEqual(["192.0.2.1", "192.0.2.2"]);
+    expect(request.ip).toBe("192.0.2.1");
+    expect(request.ips).toBe(request.ips);
+  });
+});
+
+describe('trusted proxy IPv4 prefixes', () => {
+  it('checks the full prefix range and rejects malformed networks', async () => {
+    const { parseClientIp } = await import('../../src/node-server/request')
+    const ip = '192.0.2.8', client = '198.51.100.1'
+    const resolve = (range: string) => parseClientIp(ip, { 'x-forwarded-for': client }, range).ip
+    for (const range of ['0.0.0.0/0', '192.0.2.0/24', '192.0.2.8/31', '192.0.2.8/32']) {
+      expect(resolve(range)).toBe(client)
+    }
+    for (const range of ['192.0.2.8/33', '192.0.2.8/', '192.0.2.8/24x', '192.0.2.8/24/8', '192.0.2.9/32', '192.0.2.256/24']) {
+      expect(resolve(range)).toBe(ip)
+    }
+  })
+})

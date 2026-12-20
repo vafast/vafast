@@ -10,7 +10,7 @@
  * ```typescript
  * import { getApiSpec } from 'vafast'
  *
- * // 方式 1：直接作为 handler（推荐，自动从全局 Registry 获取）
+ * // 方式 1：直接作为 handler（推荐，自动从当前请求的 Registry 获取）
  * const allRoutes = [
  *   ...routes,
  *   { method: 'GET', path: '/api-spec', handler: getApiSpec }
@@ -22,7 +22,7 @@
  */
 
 import type { TSchema } from '@sinclair/typebox'
-import type { RouteSchema } from '../defineRoute'
+import type { HandlerContext, RouteSchema } from '../defineRoute'
 import { getRouteRegistry } from './route-registry'
 
 /** 路由规范信息 */
@@ -36,6 +36,7 @@ interface RouteSpec {
   schema?: {
     body?: TSchema
     query?: TSchema
+    coerceQuery?: boolean
     params?: TSchema
     headers?: TSchema
     cookies?: TSchema
@@ -64,6 +65,7 @@ function generateSpec(routes: readonly unknown[]): ApiSpec {
   const routeSpecs: RouteSpec[] = []
 
   for (const route of routes) {
+    if (!route || typeof route !== 'object') continue
     const r = route as {
       method?: string
       path?: string
@@ -99,6 +101,7 @@ function generateSpec(routes: readonly unknown[]): ApiSpec {
         spec.schema = {}
         if (schema.body) spec.schema.body = schema.body
         if (schema.query) spec.schema.query = schema.query
+        if (schema.query && schema.coerceQuery) spec.schema.coerceQuery = true
         if (schema.params) spec.schema.params = schema.params
         if (schema.headers) spec.schema.headers = schema.headers
         if (schema.cookies) spec.schema.cookies = schema.cookies
@@ -180,11 +183,11 @@ function pathToToolName(method: string, path: string): string {
  * 获取 API 规范
  *
  * 支持多种调用方式：
- * 1. 直接作为 handler：自动从全局 Registry 获取（推荐）
+ * 1. 直接作为 handler：自动从当前请求的 Registry 获取（推荐）
  * 2. 无参调用：同上，用于 CLI/测试
  * 3. 有参调用：显式传递路由数组（灵活场景）
  *
- * @param routesOrContext - 可选，路由数组或 handler context。不传则从全局 Registry 获取
+ * @param routesOrContext - 可选，路由数组或 handler context。不传则优先使用请求所属实例，非请求代码使用全局默认值
  * @returns ApiSpec 对象
  *
  * @example
@@ -201,27 +204,23 @@ function pathToToolName(method: string, path: string): string {
  * const spec = getApiSpec()
  * ```
  */
-export function getApiSpec(routesOrContext?: readonly unknown[] | Record<string, unknown>): ApiSpec {
-  // 智能检测：是路由数组还是 handler context
-  // 路由数组：Array && 第一个元素有 method 属性
-  const isRoutesArray = Array.isArray(routesOrContext) &&
-    routesOrContext.length > 0 &&
-    typeof (routesOrContext[0] as Record<string, unknown>)?.method === 'string'
-
-  const routeList = isRoutesArray
-    ? routesOrContext
-    : getRoutesFromRegistry()
-
-  return generateSpec(routeList)
+export function getApiSpec(
+  routesOrContext?: readonly unknown[] | HandlerContext | Request | Record<string, unknown>,
+): ApiSpec {
+  // 显式传入的空数组代表没有可公开的路由。
+  if (Array.isArray(routesOrContext)) return generateSpec(routesOrContext)
+  if (routesOrContext instanceof Request) return generateSpec(getRoutesFromRegistry(routesOrContext))
+  const request = routesOrContext && 'req' in routesOrContext ? routesOrContext.req : undefined
+  return generateSpec(getRoutesFromRegistry(request as Request | undefined))
 }
 
 /**
- * 从全局 Registry 获取路由列表
+ * 从请求或全局 Registry 获取路由列表
  * 包含 schema 信息（Registry 存储完整路由）
  */
-function getRoutesFromRegistry(): readonly unknown[] {
+function getRoutesFromRegistry(request?: Request): readonly unknown[] {
   try {
-    const registry = getRouteRegistry()
+    const registry = getRouteRegistry(request)
     return registry.getAll()
   } catch {
     // Registry 未初始化时返回空数组

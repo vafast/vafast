@@ -11,7 +11,32 @@ import { composeMiddleware, errorHandler } from "../middleware";
 import { json } from "../utils/response";
 import { BaseServer } from "./base-server";
 import { RadixRouter } from "../router/radix-tree";
-import { RouteRegistry, setGlobalRegistry } from "../utils/route-registry";
+import { getApiSpec } from "../utils/contract";
+import {
+  scopeRequest,
+  requestRegistry,
+  RouteRegistry,
+  setGlobalRegistry,
+} from "../utils/route-registry";
+
+// Keep executable routes private to the server. Public metadata queries never
+// expose handlers, middleware, or a second independently maintained index.
+class ServerRoutes extends RouteRegistry {
+  constructor(private readonly router: RadixRouter) {
+    super([]);
+  }
+
+  override resolve(method: string, path: string) {
+    const exact = this.get(method, path);
+    if (exact) return exact;
+    const pattern = this.router.getRoutePattern(path, method as Method);
+    return pattern === undefined ? undefined : this.get(method, pattern);
+  }
+
+  snapshots(): ProcessedRoute[] {
+    return this.entries.map(({ route }) => ({ ...route }));
+  }
+}
 
 /**
  * Vafast 服务器
@@ -26,36 +51,44 @@ import { RouteRegistry, setGlobalRegistry } from "../utils/route-registry";
  * ```
  */
 export class Server extends BaseServer {
-  private router: RadixRouter;
-  private routes: ProcessedRoute[];
+  private readonly router = new RadixRouter();
+  private readonly registry = new ServerRoutes(this.router);
+  private prefix: Middleware[] = [errorHandler];
 
   constructor(routes: readonly ProcessedRoute[] = []) {
     super();
-    this.router = new RadixRouter();
-    this.routes = [];
-
-    if (routes.length > 0) {
-      this.registerRoutes([...routes]);
-    }
+    this.router.setCompiler(composeMiddleware);
+    this.router.precompileAll(this.prefix);
+    this.registerRoutes(routes);
+    if (routes.length) setGlobalRegistry(this.registry);
   }
 
-  private registerRoutes(routes: ProcessedRoute[]): void {
-    this.routes.push(...routes);
+  override use(mw: Middleware): void {
+    super.use(mw);
+    // 内层将路由错误转为 Response，允许 CORS 等中间件后处理。
+    // 外层捕获全局中间件本身抛出的错误。
+    this.prefix = [errorHandler, ...this.globalMiddleware, errorHandler];
+    this.router.precompileAll(this.prefix);
+  }
 
-    for (const route of routes) {
-      this.router.register(
+  private registerRoutes(routes: readonly ProcessedRoute[]): void {
+    if (!routes.length) return;
+
+    for (const source of routes) {
+      const route = {
+        ...source,
+        middleware: source.middleware && Object.freeze([...source.middleware]),
+      };
+      const previousPath = this.router.register(
         route.method as Method,
         route.path,
         route.handler,
         (route.middleware || []) as Middleware[],
       );
+      this.registry.register(route, previousPath);
     }
 
-    this.detectRouteConflicts(routes);
     this.logRoutes(routes);
-
-    // 自动设置全局 RouteRegistry
-    setGlobalRegistry(new RouteRegistry(this.routes));
   }
 
   /** 快速提取 pathname */
@@ -91,7 +124,20 @@ export class Server extends BaseServer {
   }
 
   /** 处理请求 */
-  fetch = async (req: Request): Promise<Response> => {
+  fetch = (req: Request): Promise<Response> => {
+    try {
+      // 直接交还已编译处理链的 Promise，避免 async 额外包装。
+      return requestRegistry.run(
+        this.registry,
+        this.dispatch,
+        scopeRequest(req, this.registry),
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  private dispatch = (req: Request): Promise<Response> => {
     const pathname = this.extractPathname(req.url);
     const method = req.method as Method;
 
@@ -100,17 +146,7 @@ export class Server extends BaseServer {
     if (match) {
       (req as unknown as Record<string, unknown>).params = match.params;
 
-      // 运行时组合中间件
-      // 洋葱模型：globalMiddleware → errorHandler → routeMiddleware → handler
-      // 这样 errorHandler 返回的错误响应也会经过 globalMiddleware（如 CORS）的后处理
-      const allMiddleware = [
-        ...this.globalMiddleware,
-        errorHandler,
-        ...match.middleware,
-      ];
-      const handler = composeMiddleware(allMiddleware, match.handler);
-
-      return handler(req);
+      return match.compiled!(req);
     }
 
     // OPTIONS 预检请求特殊处理：查找同路径其他方法的路由，使用其中间件
@@ -118,17 +154,11 @@ export class Server extends BaseServer {
     if (method === "OPTIONS") {
       const allowedMethods = this.router.getAllowedMethods(pathname);
       if (allowedMethods.length > 0) {
-        // 尝试获取该路径任意方法的路由中间件
-        const anyMatch = this.router.match(
-          allowedMethods[0] as Method,
-          pathname,
-        );
-        const routeMiddleware = anyMatch?.middleware || [];
-        const allMiddleware = [
-          ...this.globalMiddleware,
-          errorHandler,
-          ...routeMiddleware,
-        ];
+        // Keep 0.8.5 preflights on the first registered method. A browser
+        // does not send the target method's credentials during preflight.
+        const route = this.router.match(allowedMethods[0], pathname)!;
+        (req as unknown as Record<string, unknown>).params = route.params;
+        const allMiddleware = [...this.prefix, ...route.middleware];
 
         // OPTIONS 请求默认返回 204（中间件如 CORS 可能会提前响应）
         const optionsHandler = () =>
@@ -144,30 +174,37 @@ export class Server extends BaseServer {
 
     // 未匹配路由时，仍执行全局中间件（如 CORS 处理 OPTIONS 预检）
     if (this.globalMiddleware.length > 0) {
-      const allMiddleware = [...this.globalMiddleware, errorHandler];
-      const handler = composeMiddleware(allMiddleware, () =>
+      const handler = composeMiddleware(this.prefix, () =>
         this.createErrorResponse(method, pathname),
       );
       return handler(req);
     }
 
-    return this.createErrorResponse(method, pathname);
+    return Promise.resolve(this.createErrorResponse(method, pathname));
   };
 
   /** 动态添加单个路由 */
   addRoute(route: ProcessedRoute): void {
-    this.routes.push(route);
-    this.router.register(
-      route.method as Method,
-      route.path,
-      route.handler,
-      (route.middleware || []) as Middleware[],
-    );
+    this.registerRoutes([route]);
   }
 
   /** 动态添加多个路由 */
   addRoutes(routes: readonly ProcessedRoute[]): void {
-    this.registerRoutes([...routes]);
+    this.registerRoutes(routes);
+    // 0.8.5 selects the default registry on bulk registration, not addRoute.
+    if (routes.length) setGlobalRegistry(this.registry);
+  }
+
+  /** 在请求外也可以显式获取本实例的接口文档。 */
+  getApiSpec = () => getApiSpec(this.registry.getAll());
+
+  /** 按路由模板聚合监控数据，不保留具体参数值。 */
+  getRoutePattern(path: string, method?: string): string | undefined {
+    return this.router.getRoutePattern(path, method as Method | undefined);
+  }
+
+  getRoutePatterns(path: string): string[] {
+    return this.router.getRoutePatterns(path);
   }
 
   /** 获取路由列表 */
@@ -181,6 +218,7 @@ export class Server extends BaseServer {
    * 用于 API 文档生成、Webhook 事件注册、权限检查等场景
    */
   getRoutesWithMeta(): ProcessedRoute[] {
-    return this.routes;
+    // A caller must re-register a changed route to recompile the chain.
+    return this.registry.snapshots();
   }
 }

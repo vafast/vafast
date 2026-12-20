@@ -20,8 +20,30 @@
  * ```
  */
 
+import { requestRegistry, resolveRegistry } from './request-scope'
+
+export { requestRegistry, setGlobalRegistry } from './request-scope'
 import type { Method } from '../types'
 import type { ProcessedRoute, RouteSchema } from '../defineRoute'
+
+// Authentication and permission middleware share req.__locals. Only a
+// redispatch needs a separate Request, including when both calls overlap.
+const owner = Symbol("vafast.requestOwner")
+type ScopedRequest = Request & { [owner]?: RouteRegistry | null }
+export function scopeRequest(req: ScopedRequest, app: RouteRegistry): Request {
+  const previous = req[owner]
+  if (previous === undefined) {
+    req[owner] = app
+    return req
+  }
+  const copy: ScopedRequest = req.clone()
+  if (previous !== app) req[owner] = null
+  copy[owner] = req[owner]
+  // Preserve transport metadata without copying authentication or route state.
+  if ('ip' in req) Reflect.set(copy, 'ip', req.ip)
+  if ('ips' in req && Array.isArray(req.ips)) Reflect.set(copy, 'ips', req.ips.slice())
+  return copy
+}
 
 /**
  * 路由元信息（不含 handler 和 middleware）
@@ -44,55 +66,61 @@ export interface RouteMeta {
  */
 export class RouteRegistry<T extends Record<string, unknown> = Record<string, unknown>> {
   /** 所有路由元信息 */
-  private routes: RouteMeta[] = []
+  protected entries: { route: ProcessedRoute; meta: RouteMeta }[] = []
 
-  /** 路由映射表：METHOD:path -> RouteMeta */
-  private routeMap = new Map<string, RouteMeta>()
+  /** 路由映射表：METHOD:path -> 路由位置 */
+  private routeMap = new Map<string, number>()
 
-  /** 分类映射表：category -> RouteMeta[] */
-  private categoryMap = new Map<string, RouteMeta[]>()
+  /** 分类映射表：category -> 路由位置 */
+  private categoryMap = new Map<string, Set<number>>()
 
   constructor(routes: ProcessedRoute[]) {
-    this.buildRegistry(routes)
+    for (const route of routes) this.register(route)
   }
 
   /**
-   * 构建注册表
+   * 增量更新注册表，已持有实例的调用方也能看到新增路由。
+   * @internal
    */
-  private buildRegistry(routes: ProcessedRoute[]): void {
-    for (const route of routes) {
-      // 提取元信息（排除 handler 和 middleware）
-      const meta: RouteMeta = {
-        method: route.method as Method,
-        path: route.path,
-        name: route.name,
-        description: route.description,
-        schema: route.schema,  // 保留 schema 用于契约生成
-      }
-
-      // 检测 SSE handler 并添加标记
-      const handler = route.handler as unknown as { __sse?: { readonly __brand: 'SSE' } }
-      if (handler?.__sse?.__brand === 'SSE') {
-        meta.sse = true
-      }
-
-      // 复制扩展字段
-      for (const key of Object.keys(route)) {
-        if (!['method', 'path', 'name', 'description', 'handler', 'middleware', 'schema', 'docs'].includes(key)) {
-          meta[key] = route[key]
-        }
-      }
-
-      this.routes.push(meta)
-      this.routeMap.set(`${route.method}:${route.path}`, meta)
-
-      // 按分类索引
-      const category = this.extractCategory(route.path)
-      if (!this.categoryMap.has(category)) {
-        this.categoryMap.set(category, [])
-      }
-      this.categoryMap.get(category)!.push(meta)
+  register(route: ProcessedRoute, previousPath = route.path): number {
+    // 提取元信息（排除 handler 和 middleware）
+    const meta: RouteMeta = {
+      method: route.method as Method,
+      path: route.path,
+      name: route.name,
+      description: route.description,
+      schema: route.schema,  // 保留 schema 用于契约生成
     }
+
+    // 检测 SSE handler 并添加标记
+    const handler = route.handler as unknown as { __sse?: { readonly __brand: 'SSE' } }
+    if (handler?.__sse?.__brand === 'SSE') {
+      meta.sse = true
+    }
+
+    // 复制扩展字段
+    for (const key of Object.keys(route)) {
+      if (!['method', 'path', 'name', 'description', 'handler', 'middleware', 'schema', 'docs'].includes(key)) {
+        meta[key] = route[key]
+      }
+    }
+
+    // 以注册位置关联元信息和分类，覆盖路由时替换旧索引。
+    const previousKey = `${route.method}:${previousPath}`
+    const index = this.routeMap.get(previousKey) ?? this.entries.length
+    if (previousPath !== route.path) {
+      this.routeMap.delete(previousKey)
+      const oldCategory = this.extractCategory(previousPath)
+      const bucket = this.categoryMap.get(oldCategory)
+      bucket?.delete(index)
+      if (bucket?.size === 0) this.categoryMap.delete(oldCategory)
+    }
+    this.entries[index] = { route, meta }
+    this.routeMap.set(`${route.method}:${route.path}`, index)
+    const category = this.extractCategory(route.path)
+    if (!this.categoryMap.has(category)) this.categoryMap.set(category, new Set())
+    this.categoryMap.get(category)!.add(index)
+    return index
   }
 
   /**
@@ -111,14 +139,20 @@ export class RouteRegistry<T extends Record<string, unknown> = Record<string, un
    * 获取所有路由元信息
    */
   getAll(): RouteMeta[] {
-    return [...this.routes]
+    return this.entries.map(entry => entry.meta)
   }
 
   /**
    * 按 method + path 查询路由
    */
   get(method: string, path: string): (RouteMeta & T) | undefined {
-    return this.routeMap.get(`${method}:${path}`) as (RouteMeta & T) | undefined
+    const index = this.routeMap.get(`${method}:${path}`)
+    return index === undefined ? undefined : this.entries[index].meta as RouteMeta & T
+  }
+
+  /** Resolve a concrete URL. Standalone metadata lists have no router. */
+  resolve(method: string, path: string): (RouteMeta & T) | undefined {
+    return this.get(method, path)
   }
 
   /**
@@ -132,7 +166,7 @@ export class RouteRegistry<T extends Record<string, unknown> = Record<string, un
    * 按分类获取路由
    */
   getByCategory(category: string): RouteMeta[] {
-    return this.categoryMap.get(category) || []
+    return Array.from(this.categoryMap.get(category) ?? [], index => this.entries[index].meta)
   }
 
   /**
@@ -152,7 +186,7 @@ export class RouteRegistry<T extends Record<string, unknown> = Record<string, un
    * ```
    */
   filter<K extends string>(field: K): (RouteMeta & Record<K, unknown>)[] {
-    return this.routes.filter((r) => field in r && r[field] !== undefined) as (RouteMeta & Record<K, unknown>)[]
+    return this.getAll().filter((r) => field in r && r[field] !== undefined) as (RouteMeta & Record<K, unknown>)[]
   }
 
   /**
@@ -165,28 +199,28 @@ export class RouteRegistry<T extends Record<string, unknown> = Record<string, un
    * ```
    */
   filterBy(predicate: (route: RouteMeta) => boolean): RouteMeta[] {
-    return this.routes.filter(predicate)
+    return this.getAll().filter(predicate)
   }
 
   /**
    * 获取路由数量
    */
   get size(): number {
-    return this.routes.length
+    return this.entries.length
   }
 
   /**
    * 遍历所有路由
    */
   forEach(callback: (route: RouteMeta, index: number) => void): void {
-    this.routes.forEach(callback)
+    this.entries.forEach(({ meta }, index) => callback(meta, index))
   }
 
   /**
    * 映射所有路由
    */
   map<R>(callback: (route: RouteMeta, index: number) => R): R[] {
-    return this.routes.map(callback)
+    return this.entries.map(({ meta }, index) => callback(meta, index))
   }
 }
 
@@ -218,19 +252,8 @@ export function createRouteRegistry<T extends Record<string, unknown> = Record<s
 }
 
 // ============================================
-// 全局 Registry（单例模式）
+// 请求内按 Server 隔离，非请求代码保留全局默认值
 // ============================================
-
-/** 全局 registry 实例 */
-let globalRegistry: RouteRegistry | null = null
-
-/**
- * 设置全局 registry（框架内部使用）
- * @internal
- */
-export function setGlobalRegistry(registry: RouteRegistry): void {
-  globalRegistry = registry
-}
 
 /**
  * 获取全局路由注册表
@@ -246,11 +269,13 @@ export function setGlobalRegistry(registry: RouteRegistry): void {
  *
  * @throws 如果 Server 尚未创建
  */
-export function getRouteRegistry<T extends Record<string, unknown> = Record<string, unknown>>(): RouteRegistry<T> {
-  if (!globalRegistry) {
+export function getRouteRegistry<T extends Record<string, unknown> = Record<string, unknown>>(request?: Request): RouteRegistry<T> {
+  const registry = request ? (request as ScopedRequest)[owner] : resolveRegistry()
+  if (request && !registry) throw new Error('Request has no unique Vafast application')
+  if (!registry) {
     throw new Error('RouteRegistry not initialized. Make sure Server is created first.')
   }
-  return globalRegistry as RouteRegistry<T>
+  return registry as RouteRegistry<T>
 }
 
 /**
@@ -273,7 +298,10 @@ export function getRoute<T extends Record<string, unknown> = Record<string, unkn
   method: string,
   path: string
 ): (RouteMeta & T) | undefined {
-  return getRouteRegistry<T>().get(method, path)
+  // Middleware supplies concrete URLs. Outside dispatch retain exact lookups
+  // so tools can test whether a specific template is registered.
+  const active = requestRegistry.getStore() as RouteRegistry<T> | undefined
+  return active ? active.resolve(method, path) : getRouteRegistry<T>().get(method, path)
 }
 
 /**

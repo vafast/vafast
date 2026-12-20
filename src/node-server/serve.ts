@@ -9,6 +9,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { DEFAULT_BODY_LIMIT } from "../utils/body-limit";
 import { createProxyRequest } from "./request";
 import { writeResponse } from "./response";
 
@@ -39,7 +40,7 @@ export interface GracefulShutdownOptions {
  */
 export interface RequestTimeoutOptions {
   /**
-   * 单个请求的最大处理时间（毫秒）
+   * 等待 fetch 返回 Response 的时间（毫秒）。超时触发 request.signal，已开始的流不受影响。
    * - 默认: 0（无限制）
    * - 建议: 如果没有反向代理，设置为 30000-120000 以防 DoS
    */
@@ -85,7 +86,7 @@ export interface ServeOptions {
   /** 请求超时配置 */
   timeout?: RequestTimeoutOptions;
   /**
-   * 请求体大小限制（字节）
+   * 请求体大小限制（字节），包含 multipart 边界和字段，分块传输按读取的字节累计。
    * - 默认: 1048576 (1MB)
    * - 设置为 0 表示不限制
    * - 超过限制返回 413 Payload Too Large
@@ -96,7 +97,7 @@ export interface ServeOptions {
    * - true: 信任所有代理，从 X-Forwarded-For 等头获取真实 IP
    * - false: 不信任代理，使用 socket IP（默认）
    * - string/string[]: 信任特定 IP 或 CIDR
-   * 
+   *
    * 启用后，request 对象会附加 ip 和 ips 属性
    */
   trustProxy?: TrustProxyOption;
@@ -116,8 +117,7 @@ export interface ServeResult {
   shutdown: () => Promise<void>;
 }
 
-/** 默认请求体大小限制：1MB */
-const DEFAULT_BODY_LIMIT = 1048576;
+export { DEFAULT_BODY_LIMIT } from "../utils/body-limit";
 
 /**
  * 创建请求处理函数
@@ -139,39 +139,62 @@ function createRequestHandler(
   const maxBodySize = bodyLimit === undefined ? DEFAULT_BODY_LIMIT : bodyLimit;
 
   return async (incoming: IncomingMessage, outgoing: ServerResponse) => {
-    // 检查请求体大小限制
-    if (maxBodySize > 0) {
-      const contentLength = incoming.headers["content-length"];
-      if (contentLength && parseInt(contentLength, 10) > maxBodySize) {
-        outgoing.statusCode = 413;
-        outgoing.setHeader("Content-Type", "application/json");
-        outgoing.end(JSON.stringify({
-          code: 413,
-          message: "Payload Too Large",
-          limit: maxBodySize,
-        }));
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const controller = requestTimeout > 0 ? new AbortController() : undefined;
+
+    function stop(status: number, payload: object, reason: Error) {
+      if (stopped || outgoing.destroyed) return;
+      stopped = true;
+      clearTimeout(timeoutId);
+      controller?.abort(reason);
+      if (outgoing.headersSent) {
+        // 流式响应已经开始，无法再修改状态码。
+        outgoing.destroy();
         return;
       }
+      outgoing.statusCode = status;
+      // For a declared length let Node drain the rejected request normally.
+      // An early close can reset a client that is still writing the body.
+      if (!incoming.complete && (status !== 413 || !length)) {
+        outgoing.setHeader("Connection", "close");
+      }
+      outgoing.setHeader("Content-Type", "application/json");
+      outgoing.end(JSON.stringify(payload));
     }
 
-    // 请求级别超时处理
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    let isTimedOut = false;
+    function tooLarge(error: Error) {
+      stop(
+        413,
+        { code: 413, message: "Payload Too Large", limit: maxBodySize },
+        error,
+      );
+    }
 
-    if (requestTimeout > 0) {
+    const length = incoming.headers["content-length"];
+    if (maxBodySize > 0 && length && Number(length) > maxBodySize) {
+      tooLarge(new Error("Payload Too Large"));
+      return;
+    }
+
+    if (controller) {
       timeoutId = setTimeout(() => {
-        isTimedOut = true;
-        if (!outgoing.headersSent) {
-          outgoing.statusCode = 504;
-          outgoing.setHeader("Content-Type", "application/json");
-          outgoing.end(JSON.stringify(timeoutResponse));
-        }
+        stop(
+          504,
+          timeoutResponse,
+          new DOMException("Request timeout", "TimeoutError"),
+        );
       }, requestTimeout);
     }
 
     try {
-      // 创建代理 Request（延迟创建真实 Request）
-      const request = createProxyRequest(incoming, defaultHost, { trustProxy });
+      const request = createProxyRequest(incoming, defaultHost, {
+        trustProxy,
+        outgoing,
+        controller,
+        bodyLimit: maxBodySize,
+        onBodyLimit: tooLarge,
+      });
 
       // 调用 fetch handler
       const response = await fetch(request);
@@ -179,8 +202,11 @@ function createRequestHandler(
       // 清除超时定时器
       if (timeoutId) clearTimeout(timeoutId);
 
-      // 如果已超时，不再写入响应
-      if (isTimedOut) return;
+      // 如果已超时或超出大小限制，不再写入响应
+      if (stopped || outgoing.destroyed) {
+        await response.body?.cancel();
+        return;
+      }
 
       // 流式写入 Response
       await writeResponse(response, outgoing);
@@ -188,8 +214,8 @@ function createRequestHandler(
       // 清除超时定时器
       if (timeoutId) clearTimeout(timeoutId);
 
-      // 如果已超时，不再处理错误
-      if (isTimedOut) return;
+      // 如果已超时或超出大小限制，不再处理错误
+      if (stopped || outgoing.destroyed) return;
 
       // 错误处理
       const err = error instanceof Error ? error : new Error(String(error));
@@ -235,10 +261,26 @@ export function serve(
   options: ServeOptions,
   callback?: () => void,
 ): ServeResult {
-  const { fetch, port = 3000, hostname = "0.0.0.0", onError, gracefulShutdown, timeout, bodyLimit, trustProxy } = options;
+  const {
+    fetch,
+    port = 3000,
+    hostname = "0.0.0.0",
+    onError,
+    gracefulShutdown,
+    timeout,
+    bodyLimit,
+    trustProxy,
+  } = options;
 
   const defaultHost = `${hostname === "0.0.0.0" ? "localhost" : hostname}:${port}`;
-  const handler = createRequestHandler(fetch, defaultHost, onError, timeout, bodyLimit, trustProxy);
+  const handler = createRequestHandler(
+    fetch,
+    defaultHost,
+    onError,
+    timeout,
+    bodyLimit,
+    trustProxy,
+  );
 
   const server = createServer(handler);
 
@@ -254,6 +296,19 @@ export function serve(
     }
   }
 
+  const result = manageServer(server, port, hostname, gracefulShutdown);
+  server.listen(port, hostname, callback);
+  return result;
+}
+
+/** Shared lifecycle, including listeners attached by Node WebSocket servers. */
+export function manageServer(
+  server: HttpServer,
+  port: number,
+  hostname: string,
+  gracefulShutdown?: ServeOptions["gracefulShutdown"],
+  forceClose?: () => void,
+): ServeResult {
   // 追踪活跃连接
   const connections = new Set<import("node:net").Socket>();
 
@@ -262,71 +317,62 @@ export function serve(
     socket.on("close", () => connections.delete(socket));
   });
 
-  // 优雅关闭函数
-  let isShuttingDown = false;
+  const shutdownOptions =
+    typeof gracefulShutdown === "object" ? gracefulShutdown : {};
+  let closing: Promise<void> | undefined;
 
-  const shutdown = async (): Promise<void> => {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-
-    const shutdownOptions: GracefulShutdownOptions =
-      typeof gracefulShutdown === "object" ? gracefulShutdown : {};
-
-    const timeout = shutdownOptions.timeout ?? 30000;
-
-    // 执行关闭前回调
-    if (shutdownOptions.onShutdown) {
-      await shutdownOptions.onShutdown();
-    }
-
-    return new Promise<void>((resolve) => {
-      // 设置超时强制关闭
-      const forceCloseTimer = setTimeout(() => {
-        // 强制关闭所有连接
-        for (const socket of connections) {
-          socket.destroy();
-        }
-        connections.clear();
-        resolve();
-      }, timeout);
-
-      // 停止接受新连接
-      server.close(() => {
-        clearTimeout(forceCloseTimer);
-        shutdownOptions.onShutdownComplete?.();
-        resolve();
-      });
-
-      // 关闭空闲连接
-      for (const socket of connections) {
-        // 如果连接空闲，立即关闭
-        if (!socket.writableLength) {
-          socket.end();
-        }
-      }
+  async function drain(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, shutdownOptions.timeout ?? 30000);
     });
-  };
-
-  // 注册信号处理
-  if (gracefulShutdown) {
-    const shutdownOptions: GracefulShutdownOptions =
-      typeof gracefulShutdown === "object" ? gracefulShutdown : {};
-
-    const signals = shutdownOptions.signals ?? ["SIGINT", "SIGTERM"];
-
-    for (const signal of signals) {
-      process.on(signal, () => {
-        shutdown().then(() => process.exit(0));
+    try {
+      // Preserve hook order, but include cleanup in the shutdown budget.
+      await Promise.race([shutdownOptions.onShutdown?.(), deadline]);
+    } finally {
+      let closed = false;
+      const drained = new Promise<void>((resolve) => {
+        server.close(() => {
+          closed = true;
+          resolve();
+        });
+        server.closeIdleConnections?.();
       });
+      await Promise.race([drained, deadline]);
+      clearTimeout(timer!);
+      if (!closed) {
+        forceClose?.();
+        for (const socket of connections) socket.destroy();
+      }
+      shutdownOptions.onShutdownComplete?.();
     }
   }
 
-  // 启动服务器
-  server.listen(port, hostname, callback);
+  const shutdown = () => (closing ??= Promise.resolve().then(drain));
+
+  if (gracefulShutdown) {
+    const signals = shutdownOptions.signals ?? ["SIGINT", "SIGTERM"];
+    const onSignal = () =>
+      shutdown().then(
+        () => process.exit(0),
+        (error) => {
+          console.error("Shutdown failed", error);
+          process.exit(1);
+        },
+      );
+    for (const signal of signals) process.on(signal, onSignal);
+    server.once("close", () => {
+      for (const signal of signals) process.off(signal, onSignal);
+    });
+  }
 
   return {
     server,
-    port,
+    get port() {
+      if (port !== 0) return port;
+      const address = server.address();
+      return typeof address === "object" && address ? address.port : port;
+    },
     hostname,
     stop: () =>
       new Promise<void>((resolve, reject) => {
@@ -350,6 +396,13 @@ export function createAdaptorServer(
   bodyLimit?: number,
   trustProxy?: TrustProxyOption,
 ): HttpServer {
-  const handler = createRequestHandler(fetch, "localhost", onError, timeout, bodyLimit, trustProxy);
+  const handler = createRequestHandler(
+    fetch,
+    "localhost",
+    onError,
+    timeout,
+    bodyLimit,
+    trustProxy,
+  );
   return createServer(handler);
 }

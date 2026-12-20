@@ -8,6 +8,14 @@ describe("中间件示例", () => {
     let server: Server;
     let routes: ReturnType<typeof defineRoutes>;
 
+    function expectRequestId(request: Request, response: Response) {
+      const id = request.headers.get("X-Request-ID");
+      expect(id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(response.headers.get("X-Request-ID")).toBe(id);
+    }
+
     beforeEach(() => {
       // 日志中间件
       const logger = defineMiddleware(async (req, next) => {
@@ -76,8 +84,8 @@ describe("中间件示例", () => {
 
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("Hello with middleware!");
-      expect(response.headers.get("X-Response-Time")).toBeDefined();
-      expect(response.headers.get("X-Request-ID")).toBeDefined();
+      expect(response.headers.get("X-Response-Time")).toMatch(/^\d+\.\d{2}ms$/);
+      expectRequestId(request, response);
     });
 
     it("应该对 API 路径应用部分中间件", async () => {
@@ -89,7 +97,7 @@ describe("中间件示例", () => {
       expect(response.status).toBe(200);
       const data = await response.json();
       expect(data.message).toBe("Protected data");
-      expect(response.headers.get("X-Request-ID")).toBeDefined();
+      expectRequestId(request, response);
       // 这个路径没有 timer 中间件
       expect(response.headers.get("X-Response-Time")).toBeNull();
     });
@@ -124,21 +132,8 @@ describe("中间件示例", () => {
             origin === "*" ||
             (Array.isArray(origin) && origin.includes(reqOrigin));
 
-          // 调试信息
-          console.log("CORS Debug:", { reqOrigin, origin, isAllowedOrigin });
-
           if (req.method === "OPTIONS") {
             const resHeaders = new Headers();
-
-            // 调试信息
-            console.log("CORS Debug OPTIONS:", {
-              reqOrigin,
-              origin,
-              isAllowedOrigin,
-              methods: methods.join(","),
-              headers: headers.join(","),
-              credentials,
-            });
 
             if (isAllowedOrigin) {
               resHeaders.set(
@@ -152,12 +147,6 @@ describe("中间件示例", () => {
               if (maxAge)
                 resHeaders.set("Access-Control-Max-Age", maxAge.toString());
             }
-
-            // 调试信息
-            console.log(
-              "CORS OPTIONS response headers:",
-              Object.fromEntries(resHeaders.entries()),
-            );
 
             return new Response(null, { status: 204, headers: resHeaders });
           }
@@ -218,7 +207,7 @@ describe("中间件示例", () => {
       server.use(cors);
     });
 
-    it.skip("应该处理预检请求", async () => {
+    it("应该处理预检请求", async () => {
       const request = new Request("http://localhost/data", {
         method: "OPTIONS",
         headers: {
@@ -228,13 +217,6 @@ describe("中间件示例", () => {
       });
 
       const response = await server.fetch(request);
-
-      // 调试信息
-      console.log("Response status:", response.status);
-      console.log(
-        "Response headers:",
-        Object.fromEntries(response.headers.entries()),
-      );
 
       // CORS中间件应该处理OPTIONS请求并返回204
       expect(response.status).toBe(204);

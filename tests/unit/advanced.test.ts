@@ -12,7 +12,7 @@ describe("高级示例", () => {
         {
           method: "GET",
           path: "/upload",
-          handler: () =>
+          handler: async () =>
             new Response(
               `
             <!DOCTYPE html>
@@ -91,21 +91,20 @@ describe("高级示例", () => {
     });
 
     it("应该处理文件上传", async () => {
-      // 简化测试：只测试FormData构造，不实际发送
       const file = new File(["test content"], "test.txt", {
         type: "text/plain",
       });
       const formData = new FormData();
       formData.append("file", file);
 
-      // 验证FormData构造正确
-      expect(file.name).toBe("test.txt");
-      expect(file.size).toBe(12);
-      // Bun 可能会添加 charset=utf-8，所以用 toContain
-      expect(file.type).toContain("text/plain");
-
-      // 跳过实际的HTTP请求测试，因为FormData处理可能有问题
-      expect(formData.has("file")).toBe(true);
+      const response = await server.fetch(
+        new Request("http://localhost/upload", { method: "POST", body: formData }),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        message: "文件上传成功",
+        file: { name: "test.txt", size: 12, type: expect.stringContaining("text/plain") },
+      });
     });
 
     it("应该为缺少文件返回错误", async () => {
@@ -131,7 +130,7 @@ describe("高级示例", () => {
         {
           method: "GET",
           path: "/stream",
-          handler: () => {
+          handler: async () => {
             const stream = new ReadableStream({
               start(controller) {
                 let count = 0;
@@ -163,7 +162,7 @@ describe("高级示例", () => {
         {
           method: "GET",
           path: "/chunked",
-          handler: () => {
+          handler: async () => {
             const encoder = new TextEncoder();
             let chunkCount = 0;
 

@@ -12,7 +12,7 @@ describe("基础示例", () => {
         {
           method: "GET",
           path: "/",
-          handler: () =>
+          handler: async () =>
             new Response("来自 Vafast 的 Hello World！", {
               headers: { "Content-Type": "text/plain; charset=utf-8" },
             }),
@@ -48,7 +48,7 @@ describe("基础示例", () => {
         {
           method: "GET",
           path: "/users",
-          handler: () =>
+          handler: async () =>
             new Response(JSON.stringify(users), {
               headers: { "Content-Type": "application/json" },
             }),
@@ -56,7 +56,7 @@ describe("基础示例", () => {
         {
           method: "GET",
           path: "/users/:id",
-          handler: (req) => {
+          handler: async (req) => {
             const params = (req as any).params;
             const id = parseInt(params?.id || "0");
             const user = users.find((u) => u.id === id);

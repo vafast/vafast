@@ -139,7 +139,7 @@ describe("工具函数测试", () => {
       expect(result).toBe("");
     });
 
-    it("应该处理大小写不敏感的Content-Type", async () => {
+    it("直接调用 parseBody 时沿用大写 APPLICATION/JSON 返回文本的行为", async () => {
       const request = new Request("http://localhost/test", {
         method: "POST",
         headers: { "Content-Type": "APPLICATION/JSON" },
@@ -229,8 +229,7 @@ describe("工具函数测试", () => {
       );
       const result = parseQuery(request);
 
-      // qs库会处理重复参数，通常保留最后一个或创建数组
-      expect(result.name).toBeDefined();
+      expect(result.name).toEqual(["张三", "李四", "王五"]);
     });
 
     it("应该处理嵌套对象查询参数", () => {
@@ -239,9 +238,7 @@ describe("工具函数测试", () => {
       );
       const result = parseQuery(request);
 
-      // qs库会解析嵌套对象
-      expect(result.user).toBeDefined();
-      expect(typeof result.user).toBe("object");
+      expect(result.user).toEqual({ name: "张三", age: "25" });
     });
 
     it("应该处理数组查询参数", () => {
@@ -301,7 +298,7 @@ describe("工具函数测试", () => {
       });
 
       const result = parseHeaders(request);
-      expect(result["user-agent"]).toBeDefined();
+      expect(result["user-agent"]).toBe("TestAgent/1.0, AnotherAgent/2.0");
     });
   });
 
@@ -367,8 +364,7 @@ describe("工具函数测试", () => {
       expect(result.symbol).toBe("&=?");
     });
 
-    it("应该过滤掉undefined和null值", () => {
-      // 由于无法直接mock cookie.parse，我们测试实际行为
+    it("应该保留空字符串 Cookie", () => {
       const request = new Request("http://localhost/test", {
         headers: {
           Cookie: "valid=value; empty=",
@@ -423,7 +419,7 @@ describe("工具函数测试", () => {
         headers: { Cookie: longCookie },
       });
 
-      expect(() => parseCookies(request)).not.toThrow();
+      expect(parseCookies(request).longCookie).toBe("a".repeat(1000));
     });
 
     it("应该处理包含换行符的请求体", async () => {

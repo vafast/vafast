@@ -11,7 +11,7 @@
 
 import { Type } from "@sinclair/typebox";
 import type { Static, TSchema } from "@sinclair/typebox";
-import { TypeCompiler, type TypeCheck } from "@sinclair/typebox/compiler";
+import { createCheck } from "./schema-check";
 import type { ValueError } from "@sinclair/typebox/errors";
 import {
   createErrorDetail,
@@ -48,20 +48,20 @@ export type ValidationResult<T = unknown> =
 // ============== 缓存 ==============
 
 /** 编译器缓存 - WeakMap 避免内存泄漏 */
-const compilerCache = new WeakMap<TSchema, TypeCheck<TSchema>>();
+const compilerCache = new WeakMap<TSchema, ReturnType<typeof createCheck>>();
 
 // ============== 核心函数 ==============
 
 /**
  * 获取或创建编译后的验证器
  */
-function getCompiledValidator<T extends TSchema>(schema: T): TypeCheck<T> {
+function getCompiledValidator(schema: TSchema) {
   let compiler = compilerCache.get(schema);
   if (!compiler) {
-    compiler = TypeCompiler.Compile(schema);
+    compiler = createCheck(schema);
     compilerCache.set(schema, compiler);
   }
-  return compiler as TypeCheck<T>;
+  return compiler;
 }
 
 /** 收集单个 schema 的校验错误 */
@@ -141,6 +141,8 @@ export function validateFast<T extends TSchema>(
   return compiler.Check(data);
 }
 
+const inputLocations = ["body", "query", "params", "headers", "cookies"] as const;
+
 /**
  * 批量验证所有 Schema（用于请求验证）
  * 失败时抛出 ValidationFailedError（422 + details）
@@ -157,18 +159,10 @@ export function validateAllSchemas(
 ): typeof data {
   const details: ErrorDetail[] = [];
 
-  const checks: Array<[SchemaLocation, TSchema | undefined, unknown]> = [
-    ["body", config.body, data.body],
-    ["query", config.query, data.query],
-    ["params", config.params, data.params],
-    ["headers", config.headers, data.headers],
-    ["cookies", config.cookies, data.cookies],
-  ];
-
-  for (const [location, schema, value] of checks) {
+  for (const location of inputLocations) {
+    const schema = config[location];
     if (!schema) continue;
-
-    const rawErrors = collectSchemaErrors(schema, value);
+    const rawErrors = collectSchemaErrors(schema, data[location]);
     for (const e of rawErrors) {
       details.push(createErrorDetail(location, e));
     }
@@ -185,11 +179,10 @@ export function validateAllSchemas(
  * 预编译 Schema（启动时调用，避免首次请求开销）
  */
 export function precompileSchemas(config: SchemaConfig): void {
-  if (config.body) getCompiledValidator(config.body);
-  if (config.query) getCompiledValidator(config.query);
-  if (config.params) getCompiledValidator(config.params);
-  if (config.headers) getCompiledValidator(config.headers);
-  if (config.cookies) getCompiledValidator(config.cookies);
+  for (const location of inputLocations) {
+    const schema = config[location];
+    if (schema) getCompiledValidator(schema);
+  }
 }
 
 /**

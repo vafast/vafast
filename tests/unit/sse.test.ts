@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { Type, defineRoute, defineRoutes, defineMiddleware, Server, sse } from '../../src'
+import { Type, defineRoute, defineRoutes, defineMiddleware, Server, sse, err } from '../../src'
 
 describe('SSE (Server-Sent Events)', () => {
   describe('简单模式（推荐）', () => {
@@ -322,7 +322,8 @@ describe('SSE (Server-Sent Events)', () => {
 
       expect(text).toContain('data: before error')
       expect(text).toContain('event: error')
-      expect(text).toContain('Something went wrong')
+      expect(text).not.toContain('Something went wrong')
+      expect(text).toContain('出现了一些问题')
     })
   })
 
@@ -856,4 +857,20 @@ describe('SSE (Server-Sent Events)', () => {
       expect(text).toContain('data: null')
     })
   })
+})
+
+it('SSE only exposes messages explicitly marked as public', async () => {
+  const server = new Server(defineRoutes([
+    defineRoute({
+      method: 'GET', path: '/events', sse: true,
+      handler: async function* () {
+        yield 'ready'
+        throw err.forbidden('public message')
+      },
+    }),
+  ]))
+  const response = await server.fetch(new Request('http://localhost/events'))
+  const body = await response.text()
+  expect(body).toContain('event: error')
+  expect(body).toContain('public message')
 })

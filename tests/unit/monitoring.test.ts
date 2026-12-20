@@ -535,3 +535,60 @@ describe("Monitoring 模块", () => {
     });
   });
 });
+
+describe("monitoring retention and observers", () => {
+  it("never samples at rate zero, even at the random lower bound", async () => {
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      const app = withMonitoring(new Server(createTestRoutes()), { console: false, samplingRate: 0 });
+      expect((await app.fetch(new Request("http://test/"))).status).toBe(200);
+      expect(app.getMonitoringStatus().totalRequests).toBe(0);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it("counts completed requests independently of the retained details", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(100000000);
+    try {
+      const app = withMonitoring(new Server(createTestRoutes()), { console: false, maxRecords: 3 });
+      for (let i = 0; i < 10; i++) await app.fetch(new Request("http://test/" + (i % 2 ? "missing" : "health")));
+      const status = app.getMonitoringStatus();
+      expect(app.getMonitoringMetrics()).toHaveLength(3);
+      expect(status).toMatchObject({ totalRequests: 10, successfulRequests: 5, failedRequests: 5, rps: 1 });
+      expect(status.timeWindows.last1min).toMatchObject({ requests: 10, failed: 5, rps: 0.17 });
+      expect(status.statusCodes.detail).toEqual({ 200: 5, 404: 5 });
+      status.statusCodes.detail[200] = 99;
+      expect(app.getStatusCodeDistribution().detail[200]).toBe(5);
+      now.mockReturnValue(100010000);
+      expect(app.getRPS()).toBe(0);
+      expect(app.getTimeWindowStats(60000).requests).toBe(10);
+      now.mockReturnValue(103600000);
+      await app.fetch(new Request("http://test/"));
+      expect(app.getTimeWindowStats(3600000).requests).toBe(1);
+      expect(app.getMonitoringStatus().totalRequests).toBe(11);
+      app.resetMonitoring();
+      expect(app.getTimeWindowStats(60000).requests).toBe(0);
+      expect(app.getStatusCodeDistribution().detail).toEqual({});
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("isolates throwing and rejecting observers from the reply and each other", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const slow = vi.fn(async () => { throw Error("slow"); });
+    const app = withMonitoring(new Server(createTestRoutes()), {
+      console: false, slowThreshold: -1,
+      onRequest() { throw Error("observer"); }, onSlowRequest: slow,
+    });
+    try {
+      const response = await app.fetch(new Request("http://test/"));
+      expect(await response.text()).toBe("Hello");
+      expect(slow).toHaveBeenCalledOnce();
+      expect(errors).toHaveBeenCalledTimes(2);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+});

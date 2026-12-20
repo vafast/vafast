@@ -2,7 +2,8 @@
  * API Spec 生成器测试
  */
 
-import { describe, it, expect, expectTypeOf, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, expectTypeOf, vi } from 'vitest'
+import { Server } from '../../src/server/server'
 import { getApiSpec, generateAITools } from '../../src/utils/contract'
 import { defineRoutes, defineRoute, defineMiddleware } from '../../src/defineRoute'
 import { createRouteRegistry, setGlobalRegistry } from '../../src/utils/route-registry'
@@ -185,13 +186,10 @@ describe('API Spec 生成器', () => {
       expect(contract.routes[1].schema?.body).toBeDefined()
     })
 
-    it('Registry 未初始化时应该返回空路由', () => {
-      // 不设置 Registry，直接调用
-      // 注意：这里因为之前测试可能设置了 Registry，所以需要重置
-      // 但由于没有 clearGlobalRegistry，这个测试可能会受前面测试影响
-      // 实际使用中，Server 创建后 Registry 总是存在的
-      const contract = getApiSpec()
-      expect(contract.routes).toBeDefined()
+    it('Registry 未初始化时应该返回空路由', async () => {
+      vi.resetModules()
+      const { getApiSpec: getFreshSpec } = await import('../../src/utils/contract')
+      expect(getFreshSpec().routes).toEqual([])
     })
   })
 
@@ -232,9 +230,23 @@ describe('API Spec 生成器', () => {
     })
   })
 
+  async function expectJson(
+    routes: ReturnType<typeof defineRoutes>, path: string, expected: unknown, body?: unknown
+  ) {
+    const server = new Server(routes)
+    const request = new Request('http://localhost' + path, body === undefined ? {} : {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+    const response = await server.fetch(request)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual(expected)
+  }
+
   describe('类型推断', () => {
-    it('body 应该正确推断类型', () => {
-      defineRoute({
+    it('body 应该正确推断类型', async () => {
+      const route = defineRoute({
         method: 'POST',
         path: '/test',
         schema: { body: Type.Object({ name: Type.String(), age: Type.Number() }) },
@@ -245,10 +257,11 @@ describe('API Spec 生成器', () => {
           return body
         }
       })
+      await expectJson(defineRoutes([route]), '/test', { name: 'Alice', age: 22 }, { name: 'Alice', age: 22 })
     })
 
     it('query 应该正确推断类型', () => {
-      defineRoute({
+      const route = defineRoute({
         method: 'GET',
         path: '/test',
         schema: { query: Type.Object({ page: Type.Number(), limit: Type.Number() }) },
@@ -259,10 +272,14 @@ describe('API Spec 生成器', () => {
           return query
         }
       })
+      const [spec] = getApiSpec(defineRoutes([route])).routes
+      expect(spec.schema?.query?.properties).toMatchObject({
+        page: { type: 'number' }, limit: { type: 'number' }
+      })
     })
 
-    it('params 应该正确推断类型', () => {
-      defineRoute({
+    it('params 应该正确推断类型', async () => {
+      const route = defineRoute({
         method: 'GET',
         path: '/users/:id',
         schema: { params: Type.Object({ id: Type.String() }) },
@@ -272,23 +289,25 @@ describe('API Spec 生成器', () => {
           return params
         }
       })
+      await expectJson(defineRoutes([route]), '/users/42', { id: '42' })
     })
 
-    it('无 schema 时上下文属性应该是默认类型', () => {
-      defineRoute({
+    it('无 schema 时上下文属性应该是默认类型', async () => {
+      const route = defineRoute({
         method: 'GET',
         path: '/test',
         handler: ({ query, params }) => {
           // 无 schema 时，query 和 params 是 Record<string, string>
           expectTypeOf(query).toEqualTypeOf<Record<string, string>>()
           expectTypeOf(params).toEqualTypeOf<Record<string, string>>()
-          return { ok: true }
+          return { query, params }
         }
       })
+      await expectJson(defineRoutes([route]), '/test?q=hello', { query: { q: 'hello' }, params: {} })
     })
 
     it('多个 schema 字段应该同时正确推断', () => {
-      defineRoute({
+      const route = defineRoute({
         method: 'POST',
         path: '/users/:id',
         schema: {
@@ -303,10 +322,16 @@ describe('API Spec 生成器', () => {
           return { id: params.id, name: body.name }
         }
       })
+      const [spec] = getApiSpec(defineRoutes([route])).routes
+      expect(spec.schema).toMatchObject({
+        params: { properties: { id: { type: 'string' } } },
+        body: { properties: { name: { type: 'string' } } },
+        query: { properties: { version: { type: 'number' } } }
+      })
     })
 
-    it('嵌套路由中子路由应该正确推断类型', () => {
-      defineRoute({
+    it('嵌套路由中子路由应该正确推断类型', async () => {
+      const route = defineRoute({
         path: '/api',
         children: [
           defineRoute({
@@ -320,6 +345,7 @@ describe('API Spec 生成器', () => {
           })
         ]
       })
+      await expectJson(defineRoutes([route]), '/api/users', { name: 'Alice' }, { name: 'Alice' })
     })
   })
 
@@ -452,8 +478,8 @@ describe('API Spec 生成器', () => {
       return next({ permissions: ['read', 'write'] })
     })
 
-    it('单个中间件应该正确推断类型', () => {
-      defineRoute({
+    it('单个中间件应该正确推断类型', async () => {
+      const route = defineRoute({
         method: 'GET',
         path: '/profile',
         middleware: [authMiddleware],
@@ -463,10 +489,11 @@ describe('API Spec 生成器', () => {
           return { userId: user.id }
         }
       })
+      await expectJson(defineRoutes([route]), '/profile', { userId: '1' })
     })
 
-    it('多个中间件应该合并类型', () => {
-      defineRoute({
+    it('多个中间件应该合并类型', async () => {
+      const route = defineRoute({
         method: 'GET',
         path: '/admin',
         middleware: [authMiddleware, adminMiddleware],
@@ -476,10 +503,11 @@ describe('API Spec 生成器', () => {
           return { userId: user.id, can: permissions }
         }
       })
+      await expectJson(defineRoutes([route]), '/admin', { userId: '1', can: ['read', 'write'] })
     })
 
-    it('中间件类型应该与 schema 类型共存', () => {
-      defineRoute({
+    it('中间件类型应该与 schema 类型共存', async () => {
+      const route = defineRoute({
         method: 'POST',
         path: '/users',
         middleware: [authMiddleware],
@@ -490,6 +518,7 @@ describe('API Spec 生成器', () => {
           return { createdBy: user.id, name: body.name }
         }
       })
+      await expectJson(defineRoutes([route]), '/users', { createdBy: '1', name: 'Alice' }, { name: 'Alice' })
     })
 
     it('运行时应该正确传递中间件上下文', async () => {
@@ -502,19 +531,7 @@ describe('API Spec 生成器', () => {
         })
       ])
 
-      // 模拟请求
-      const req = new Request('http://localhost/test')
-      const handler = routes[0].handler
-
-      // 先执行中间件
-      const middleware = routes[0].middleware![0]
-      let handlerCalled = false
-      await middleware(req, async () => {
-        handlerCalled = true
-        return new Response()
-      })
-
-      expect(handlerCalled).toBe(true)
+      await expectJson(routes, '/test', { userId: '1', userName: 'Test User' })
     })
   })
 })

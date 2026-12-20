@@ -1,120 +1,23 @@
+import { parseClientIp, type TrustProxyOption } from "../utils/client-ip";
+export { parseClientIp, type TrustProxyOption } from "../utils/client-ip";
 /**
  * 优化的 Request 代理
  * 延迟创建真实 Request，减少不必要的对象分配
  */
 
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
+import { VafastError } from "../middleware";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
-import type { IncomingMessage } from "node:http";
-import type { Socket } from "node:net";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 // 内部 Symbol
 const requestCache = Symbol("requestCache");
 const incomingKey = Symbol("incoming");
+const optionsKey = Symbol("options");
+const controllerKey = Symbol("controller");
 const urlKey = Symbol("url");
 const headersKey = Symbol("headers");
-const ipKey = Symbol("ip");
-const ipsKey = Symbol("ips");
-
-/** 信任代理配置类型 */
-export type TrustProxyOption = boolean | string | string[];
-
-/**
- * IP 解析优先级列表
- * 参考业界标准和各大云厂商
- */
-const IP_HEADERS = [
-  "x-forwarded-for",      // 标准代理头（优先级最高）
-  "x-real-ip",            // Nginx
-  "x-client-ip",          // Apache
-  "cf-connecting-ip",     // Cloudflare
-  "fastly-client-ip",     // Fastly
-  "x-cluster-client-ip",  // GCP
-  "true-client-ip",       // Akamai & Cloudflare
-  "fly-client-ip",        // Fly.io
-  "x-forwarded",          // RFC 7239
-  "forwarded-for",        // RFC 7239
-  "forwarded",            // RFC 7239
-  "appengine-user-ip",    // GCP AppEngine
-  "cf-pseudo-ipv4",       // Cloudflare IPv6 兼容
-];
-
-/**
- * 检查 IP 是否在 CIDR 范围内
- */
-function isIpInCidr(ip: string, cidr: string): boolean {
-  // 简单实现：只支持精确匹配和 /8, /16, /24 掩码
-  if (!cidr.includes("/")) {
-    return ip === cidr;
-  }
-  
-  const [network, maskStr] = cidr.split("/");
-  const mask = parseInt(maskStr, 10);
-  
-  const ipParts = ip.split(".").map(Number);
-  const networkParts = network.split(".").map(Number);
-  
-  if (ipParts.length !== 4 || networkParts.length !== 4) {
-    return false;
-  }
-  
-  const ipNum = (ipParts[0] << 24) | (ipParts[1] << 16) | (ipParts[2] << 8) | ipParts[3];
-  const networkNum = (networkParts[0] << 24) | (networkParts[1] << 16) | (networkParts[2] << 8) | networkParts[3];
-  const maskNum = ~((1 << (32 - mask)) - 1);
-  
-  return (ipNum & maskNum) === (networkNum & maskNum);
-}
-
-/**
- * 检查是否应该信任代理
- */
-function shouldTrustProxy(
-  socketIp: string | undefined,
-  trustProxy: TrustProxyOption,
-): boolean {
-  if (trustProxy === true) return true;
-  if (trustProxy === false || !trustProxy) return false;
-  if (!socketIp) return false;
-  
-  const trustedList = Array.isArray(trustProxy) ? trustProxy : [trustProxy];
-  return trustedList.some((trusted) => isIpInCidr(socketIp, trusted));
-}
-
-/**
- * 从请求头解析客户端 IP
- */
-function parseClientIp(
-  incoming: IncomingMessage,
-  trustProxy: TrustProxyOption,
-): { ip: string; ips: string[] } {
-  const socket = incoming.socket as Socket;
-  const socketIp = socket.remoteAddress || "";
-  
-  // 如果不信任代理，直接返回 socket IP
-  if (!shouldTrustProxy(socketIp, trustProxy)) {
-    return { ip: socketIp, ips: [socketIp] };
-  }
-  
-  // 尝试从各种头中获取 IP
-  for (const header of IP_HEADERS) {
-    const value = incoming.headers[header];
-    if (value) {
-      const headerValue = Array.isArray(value) ? value[0] : value;
-      // X-Forwarded-For 可能包含多个 IP，逗号分隔
-      if (header === "x-forwarded-for") {
-        const ips = headerValue.split(",").map((ip) => ip.trim()).filter(Boolean);
-        if (ips.length > 0) {
-          return { ip: ips[0], ips };
-        }
-      } else {
-        return { ip: headerValue.trim(), ips: [headerValue.trim()] };
-      }
-    }
-  }
-  
-  // 回退到 socket IP
-  return { ip: socketIp, ips: [socketIp] };
-}
+const clientKey = Symbol("client");
 
 /**
  * 从 rawHeaders 高效解析 Headers
@@ -149,10 +52,57 @@ interface ProxyRequestInternal {
   [requestCache]?: Request;
   [incomingKey]: IncomingMessage;
   [urlKey]: string;
+  [optionsKey]?: CreateProxyRequestOptions;
+  [controllerKey]?: AbortController;
   [headersKey]?: Headers;
-  [ipKey]?: string;
-  [ipsKey]?: string[];
+  [clientKey]: { ip: string; ips?: string[] };
   _getRequest(): Request;
+}
+
+/** 按原始字节计数，保留流式读取和背压。超限时只终止转换流，让 HTTP 层发完 413。 */
+function requestBody(proxy: ProxyRequestInternal) {
+  const incoming = proxy[incomingKey];
+  const options = proxy[optionsKey];
+  const limit = options?.bodyLimit ?? 0;
+  if (limit <= 0) return incoming;
+  let received = 0;
+  const limited = new Transform({
+    transform(chunk, _encoding, done) {
+      received += chunk.byteLength;
+      if (received <= limit) return done(null, chunk);
+      const error = new VafastError("Payload Too Large", { status: 413, expose: true });
+      options?.onBodyLimit?.(error);
+      proxy[controllerKey]?.abort(error);
+      done(error);
+    },
+  });
+  const onError = (error: Error) => limited.destroy(error);
+  const onClose = () => {
+    if (!incoming.complete) limited.destroy(new Error("Request interrupted"));
+  };
+  incoming.once("error", onError);
+  incoming.once("close", onClose);
+  limited.once("close", () => {
+    incoming.off("error", onError);
+    incoming.off("close", onClose);
+    if (!incoming.complete && !incoming.destroyed) incoming.resume();
+  });
+  return incoming.pipe(limited);
+}
+
+// 直接传递由 HTTP 生命周期持有的信号。Node 22/24 可能回收临时 Request
+// 和它派生的 signal，使仅持有下游 fetch 的请求收不到后续取消事件。
+function requestSignal(proxy: ProxyRequestInternal): AbortSignal {
+  if (proxy[controllerKey]) return proxy[controllerKey].signal;
+  const options = proxy[optionsKey];
+  const controller = options?.controller ?? new AbortController();
+  proxy[controllerKey] = controller;
+  const outgoing = options?.outgoing;
+  if (outgoing?.destroyed) controller.abort();
+  else outgoing?.once("close", () => {
+    if (!outgoing.writableFinished) controller.abort();
+  });
+  return controller.signal;
 }
 
 /**
@@ -164,13 +114,15 @@ function createRealRequest(proxy: ProxyRequestInternal): Request {
   const init: RequestInit & { duplex?: string } = {
     method,
     headers: proxy[headersKey] || parseHeaders(incoming.rawHeaders),
+    signal: requestSignal(proxy),
   };
 
   // 只有非 GET/HEAD 请求才有 body
   if (method !== "GET" && method !== "HEAD") {
     // 使用 Node.js 原生流转换，避免收集 chunks
     const nodeWebStream = Readable.toWeb(
-      incoming,
+      requestBody(proxy),
+      { strategy: { highWaterMark: 1 } },
     ) as NodeReadableStream<Uint8Array>;
     init.body = toWebStream(nodeWebStream);
     init.duplex = "half";
@@ -227,11 +179,17 @@ Object.defineProperty(requestPrototype, "_getRequest", {
   enumerable: false,
 });
 
+Object.defineProperty(requestPrototype, "signal", {
+  get() {
+    return requestSignal(this as ProxyRequestInternal);
+  },
+  enumerable: true,
+});
+
 // 代理需要访问真实 Request 的属性
 const proxyGetters = [
   "body",
   "bodyUsed",
-  "signal",
   "cache",
   "credentials",
   "destination",
@@ -300,7 +258,7 @@ bodyMethods.forEach((key) => {
 Object.defineProperty(requestPrototype, "ip", {
   get() {
     const self = this as ProxyRequestInternal;
-    return self[ipKey] || "";
+    return self[clientKey].ip;
   },
   enumerable: true,
 });
@@ -309,7 +267,8 @@ Object.defineProperty(requestPrototype, "ip", {
 Object.defineProperty(requestPrototype, "ips", {
   get() {
     const self = this as ProxyRequestInternal;
-    return self[ipsKey] || [];
+    const client = self[clientKey];
+    return client.ips ??= [client.ip];
   },
   enumerable: true,
 });
@@ -319,6 +278,14 @@ Object.setPrototypeOf(requestPrototype, Request.prototype);
 
 /** 创建代理 Request 的选项 */
 export interface CreateProxyRequestOptions {
+  /** @internal */
+  controller?: AbortController;
+  /** 请求体字节上限，0 表示不限制 */
+  bodyLimit?: number;
+  /** @internal */
+  onBodyLimit?: (error: Error) => void;
+  /** 将客户端断开事件传递给 Request.signal */
+  outgoing?: ServerResponse;
   /** 信任代理配置 */
   trustProxy?: TrustProxyOption;
 }
@@ -336,6 +303,7 @@ export function createProxyRequest(
 ): Request {
   const req = Object.create(requestPrototype) as ProxyRequestInternal;
   req[incomingKey] = incoming;
+  req[optionsKey] = options;
 
   // 构建 URL
   const host = incoming.headers.host || defaultHost;
@@ -344,17 +312,11 @@ export function createProxyRequest(
     : "http";
   req[urlKey] = `${protocol}://${host}${incoming.url || "/"}`;
 
-  // 解析客户端 IP（如果启用了 trustProxy）
-  if (options?.trustProxy) {
-    const { ip, ips } = parseClientIp(incoming, options.trustProxy);
-    req[ipKey] = ip;
-    req[ipsKey] = ips;
-  } else {
-    // 默认使用 socket IP
-    const socketIp = (incoming.socket as Socket).remoteAddress || "";
-    req[ipKey] = socketIp;
-    req[ipsKey] = [socketIp];
-  }
+  // 在连接关闭前记录地址。未启用代理时，等中间件首次读取 ips 再创建数组。
+  const ip = incoming.socket.remoteAddress || "";
+  req[clientKey] = options?.trustProxy
+    ? parseClientIp(ip, incoming.headers, options.trustProxy)
+    : { ip };
 
   return req as unknown as Request;
 }

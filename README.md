@@ -26,17 +26,40 @@ npm run dev
 
 > 💡 想要手动配置？查看 [安装](#-安装) 部分。
 
-## ⚡ 性能
+## ⚡ 性能与验证
 
-| 框架 | RPS | 相对性能 |
-|------|-----|----------|
-| Elysia | ~118K | 100% |
-| **Vafast** | **~101K** | **86%** |
-| Express | ~56K | 48% |
-| Hono | ~56K | 47% |
+2026-12-21，未发布的 Vafast 0.9.0-beta.2 与 Elysia 1.4.34、Go 1.27.5 做了同机短测。动态路由执行四次请求头检查，每秒请求数与服务进程 RSS 如下。
 
-> **Vafast 比 Express/Hono 快约 1.8x！**  
-> 测试环境：Bun 1.2.20, macOS, wrk 基准测试 (4线程, 100连接, 30s)
+| 实现 | 单进程请求/秒 | 单进程 RSS MiB | 4 路请求/秒 | 4 路 RSS MiB |
+|---|---:|---:|---:|---:|
+| Vafast · Bun | 187,575 | 60.4 | 235,726 | 205.6 |
+| Elysia · Bun | 228,639 | 52.5 | 235,447 | 179.0 |
+| Vafast · Node | 122,567 | 144.9 | 231,071 | 479.5 |
+| Elysia · Node | 154,997 | 110.0 | 234,545 | 430.2 |
+| Go net/http | 168,418 | 17.3 | 229,720 | 19.4 |
+
+单进程下 Vafast 吞吐比 Elysia 在 Bun 上低 18.0%，在 Node 上低 20.9%。4 路使用四个 JS 服务进程，Go 使用一个进程并设置 GOMAXPROCS=4。压测端和服务端共用机器，后台有其他负载。4 路数据接近，无法据此判断各自的性能上限。[查看纯文本、固定 JSON、动态路由和测试条件](benchmarks/results/2026-12-21/beta2/README.md)。
+
+### 历史优化对照
+
+2026-12-20 本地未发布构建，Apple M6、macOS arm64、24 GiB。下表对比本轮 Node 请求代理调整前后，统一依赖和 `serve()` 入口。单服务进程，wrk 同机 2 线程、32 条长连接。每组预热 2 秒，轮换顺序串行加压，每轮 2 秒。第二组反转服务启动顺序。Node 固定 JSON 共 12 轮，其余各 8 轮。
+
+| 运行时 | 场景 | 请求/秒 | 吞吐变化 | P99 毫秒 | RSS MiB | CPU % |
+|---|---|---:|---:|---:|---:|---:|
+| Node 26.15.1 | 固定 JSON | 136,494 → 140,083 | +2.63% | 0.595 → 0.542 | 126.8 → 120.8 | 93.8 → 94.1 |
+| Node 26.15.1 | 动态四层 | 129,372 → 129,133 | -0.19% | 0.556 → 0.546 | 133.9 → 133.9 | 94.7 → 95.7 |
+| Bun 1.5.0 | 固定 JSON | 207,227 → 199,695 | -3.63% | 0.391 → 0.432 | 64.2 → 63.8 | 94.9 → 95.3 |
+| Bun 1.5.0 | 动态四层 | 192,802 → 186,621 | -3.21% | 0.426 → 0.458 | 62.9 → 63.5 | 95.7 → 96.1 |
+
+各列分别取中位数。RSS 为每轮服务进程常驻内存采样的中位数，不含压测端。100% CPU 约等于一个逻辑核。上次固定 JSON 下降 5.20% 的现象未稳定复现。本次另测架构修订前的基线为 139,307 请求/秒，最终构建与它相差 +0.56%。短测有波动，数据不代表稳定的生产提速。
+
+Bun 另做逐轮重启复测，轮换首测版本，每份构建各 6 轮。每轮预热 2 秒、正式压测 2 秒，固定 JSON 为 205,996 → 199,731 请求/秒（-3.04%），动态四层为 187,060 → 190,906 请求/秒（+2.06%）。固定 JSON 复测中有 3 轮变快、3 轮变慢，中位数仍偏低。这组结果单独列示，未与常驻进程数据混合。 最后将两份构建依次复制到同一目录，使用相同入口路径逐轮重启，每份各测 10 轮。Bun 固定 JSON 为 204,961 → 201,419 请求/秒（-1.73%），优化后有 4 轮吞吐更高。
+
+2026-12-21 [Bun 固定 JSON 复测与并发验证](benchmarks/results/2026-12-21/README.md) 将每轮改为 10 秒，12 组成对结果为 195,035 → 198,278 请求/秒（+1.66%）。优化前有一次超时，已保留原始结果并重测整组。
+
+beta.2 在 Node 22、24、26 和 Bun 1.5 各通过 590 项框架测试、55 项安装包检查（含 18 项本地补充）和 10 项中间件联测。22 个本地项目未发现新增类型错误。对照 npm 0.8.5，1,818 次路由匹配的处理器和参数均一致。权限、日志、Webhook 对动态路径和尾斜杠的处理有修正，详见[兼容性说明](benchmarks/results/2026-12-20/review/README.md)。
+
+[Node 固定 JSON 排查与逐轮结果](benchmarks/results/2026-12-20/node-json/README.md) · [架构修订实验](benchmarks/results/2026-12-20/review/README.md) · [跨框架、PM2 和计算实验](benchmarks/results/2026-12-20/README.md) · [复测命令](benchmarks/README.md) · [测试说明](tests/README.md)
 
 ## 📦 安装
 
@@ -70,8 +93,8 @@ const routes = defineRoutes([
 ]);
 
 const server = new Server(routes);
-serve({ fetch: server.fetch, port: 3000 }, (info) => {
-  console.log(`🚀 Server running at http://localhost:${info.port}`);
+serve({ fetch: server.fetch, port: 3000 }, () => {
+  console.log("🚀 Server running at http://localhost:3000");
 });
 ```
 
@@ -364,7 +387,7 @@ export default { fetch: server.fetch };
 
 **对比：Vafast 的类型跟着 Handler 走，而不是跟着 App 实例走。**
 
-### 边缘原生 — 一行代码，任意运行时
+### 在 Bun、Cloudflare Workers 和 Node.js 中运行
 
 **Bun 环境完整示例：**
 ```typescript
@@ -384,7 +407,7 @@ export default { port: 3000, fetch: server.fetch };
 
 **Cloudflare Workers 完整示例：**
 ```typescript
-import { Server, defineRoute, defineRoutes } from 'vafast';
+import { Server, defineRoute, defineRoutes } from 'vafast/web';
 
 const routes = defineRoutes([
   defineRoute({
@@ -451,7 +474,6 @@ export default { fetch: server.fetch };" > index.ts && bun index.ts
 | **扩展字段** | ❌ 不支持 | ❌ 不支持 | **✅ 任意扩展字段** |
 | **元数据查询** | ❌ 需遍历 | ❌ 需遍历 | **✅ RouteRegistry API** |
 | **业务集成** | ⚠️ 需额外配置 | ⚠️ 需额外配置 | **✅ 声明式集成** |
-| **性能 (RPS)** | ~118K | ~56K | **~101K** |
 | **学习曲线** | 中等 | 简单 | **简单** |
 | **API 风格** | 函数式链 | Express-like | **配置式** |
 
@@ -459,7 +481,6 @@ export default { fetch: server.fetch };" > index.ts && bun index.ts
 
 | 如果你... | 选择 |
 |----------|------|
-| 追求极致性能 | Elysia (~118K) > **Vafast (~101K)** > Hono (~56K) |
 | 喜欢链式 API | Elysia 或 Hono |
 | **需要路由一览表** | **✅ Vafast** |
 | **需要精确中间件控制** | **✅ Vafast** |
@@ -516,6 +537,14 @@ router.register('GET', '/users/admin', staticHandler);  // 后注册
 GET /users/admin   → staticHandler  ✅ 静态优先
 GET /users/123     → dynamicHandler
 ```
+
+**路径与 HTTP 方法**
+
+Vafast 先选择最具体的完整路径，再检查 HTTP 方法。若同时注册 `GET /users/new` 和 `PUT /users/:id`，请求 `PUT /users/new` 会返回 405 和 `Allow: GET`，不会把 `new` 当作用户 ID。
+
+如果静态分支只匹配了路径前缀，路由器会继续尝试参数或通配符分支。例如注册 `GET /users/new/edit` 和 `GET /users/:id/posts` 后，`/users/new/posts` 会匹配第二条路由。GET 可正常访问，POST 返回 405，自动 OPTIONS 默认返回 204，两者都携带 `Allow: GET`。没有完整匹配的路径仍返回 404。
+
+显式注册的 OPTIONS 优先。自动预检沿用匹配路径下第一个允许方法的中间件，实际请求执行对应方法自己的中间件。例如先注册 GET 再注册需要鉴权的 POST，预检可以成功，未授权的 POST 仍会被拒绝。需要单独控制预检时，请显式注册 OPTIONS。
 
 **3. 同一位置支持不同参数名**
 
@@ -580,8 +609,11 @@ defineRoute({
 | 场景 | HTTP | 响应体 |
 |------|------|--------|
 | 成功 | 2xx | 裸 JSON 业务数据 |
+| 非空 application/json 请求体语法错误 | 400 | `{ code: 400, message }` |
 | Schema 校验失败 | **422** | `{ code: 422, message, details[] }` |
 | 业务/鉴权错误 | 4xx/5xx | `{ code: number, message: string }` |
+
+空 JSON 请求体仍按未提供处理。未声明可公开的异常在 HTTP 和 SSE 中都使用通用提示。通过 `err.*()` 或 `new VafastError(message, { expose: true })` 显式公开的消息仍返回给调用方。全局中间件抛出的业务异常也会在 `Server.fetch` 内转换为响应。
 
 `code` 始终为 **number**（HTTP 状态码或业务码如 `40101`）。
 
@@ -735,7 +767,36 @@ defineRoute({
 })
 ```
 
+### 上传限制和请求取消
+
+Node 和 Bun 共用 `serve({ fetch: app.fetch, bodyLimit: 16 * 1024 * 1024, timeout: { requestTimeout: 30000 } })`。
+
+- `bodyLimit` 默认 1 MiB，设为 0 取消限制。已知长度超限时直接返回 413。分块请求在读取时累计字节，包含 multipart 分隔符和表单字段。流式处理器应在完整读取并校验后提交写操作。响应已开始后无法改写状态码，超限将关闭连接。
+- `requestTimeout` 默认 0。超时返回 504，同时触发 `req.signal`。用 `fetch(url, { signal: req.signal })` 将取消传给上游。处理器返回 Response 后计时结束，SSE 等长连接仍可继续传输。
+- 这两项配置属于 Vafast 的 HTTP 适配器。直接调用 `app.fetch(request)` 或使用其他 HTTP 服务器时，由调用方管理大小限制和超时。
+
+### 查询参数转换
+
+默认保持原始查询值。路由显式设置 `schema.coerceQuery` 后，先转换再执行 TypeBox 校验。
+
+```ts
+defineRoute({
+  method: "GET",
+  path: "/items",
+  schema: {
+    coerceQuery: true,
+    query: Type.Object({ page: Type.Integer({ minimum: 1 }), active: Type.Boolean() })
+  },
+  handler: ({ query }) => query
+})
+```
+
+`/items?page=2&active=false` 得到数字 2 和布尔值 false。支持十进制数、整数、精确小写的 true 和 false、嵌套对象和数组。数组字段允许单值或重复参数。字符串字段不转换。整数拒绝小数、指数及超出安全范围的值。非法值仍按 schema 返回 422。联合类型不自动猜测分支。
+
 ### 中间件
+
+`next({ user })` 仍可通过 `ctx.user` 读取。所有注入值也可以从 `ctx.locals` 获取。与 `req`、`body`、`query`、`params`、`headers`、`cookies`、`locals` 重名的字段不会覆盖框架上下文。中间件已读取请求体时可用 `next({ body })` 移交解析结果，该值须先通过路由校验。
+
 
 ```typescript
 import { defineMiddleware } from 'vafast';
@@ -1057,7 +1118,16 @@ const postRoutes = getRoutesByMethod('POST')
 const authRoutes = getAllRoutes().filter(r => r.path.startsWith('/auth'))
 ```
 
-> 💡 **提示**：Server 创建时会自动设置全局 RouteRegistry，无需手动创建。在任意文件中导入 `getRouteRegistry()` 即可访问。
+Node 和 Bun 的请求内，`getRouteRegistry()` 和 `getApiSpec()` 使用当前 Server 的注册表，支持异步中间件和 SSE。在请求之外，使用 `app.getApiSpec()` 明确选择服务，或传入 `getApiSpec(routes)` 指定路由。请求外的无参调用沿用最后一次注册路由的默认注册表。
+
+**中间件与路由元数据**
+
+启用请求日志的服务建议配套升级核心和 `@vafast/request-logger`。新版日志中间件读到分块请求超限时保留 413 日志，并终止后续鉴权和业务处理。其余服务可先升级核心，再按需更新插件。新版插件在 Node 和 Bun 上优先使用适配器提供的 `req.ip`。直连时保持 `trustProxy: false`。经反向代理时，配置可信代理并让入口覆盖客户端传入的转发头。IPv4 CIDR 前缀支持 0 到 32，非法网段不会命中。注意 `0.0.0.0/0` 信任所有 IPv4 来源。如果 `X-Forwarded-For` 和 `X-Real-IP` 不同，启用代理信任后默认限流键可能变化。自定义 `generator` 不受影响。参见[中间件兼容性验证](./tests/ecosystem/README.md)。
+
+- Node 和 Bun 的中间件可用 `getRoute(req.method, new URL(req.url).pathname)`。当实际 URL 带参数、尾斜杠或重复斜杠时，查询沿用分发时的路径优先规则。请求外的 `getRoute()` 和 `registry.get()` 仍按注册字符串精确查询。Web 中请用 `getRouteRegistry(req).resolve(method, pathname)`。
+- 原先漏掉的权限、`log: false` 和 Webhook 声明会生效。动态路由使用权限或 Webhook 插件时，建议显式设置稳定的权限名和事件名，避免插件根据每个实际 ID 生成不同的名称。
+- 注册时固定中间件列表。要替换鉴权逻辑，请用 `addRoute` 或 `addRoutes` 重新注册。仅修改传入的数组对业务请求和预检都无效。
+- 每次请求使用独立的 Request。重复分发同一对象会克隆，保留 IP 信息，隔离中间件上下文和路由参数。已消费或锁定的请求体不能克隆。跨应用共享同一请求后，显式查询归属会失败，请直接用对应的 `app.getApiSpec()`。
 
 ### API Spec 生成
 
@@ -1185,6 +1255,10 @@ const { data, error } = await api.users.get({ page: 1 })
 
 ## 📊 内置监控
 
+`monitored.getPathStats("/items/42")` 合并匹配同一路径的各方法模板。可传第二个参数 `"POST"` 单独查看该方法，或直接用 `"/items/:id"` 查看特定模板。
+
+`byPath` 默认按路由模板聚合，例子为 `/users/:id`。原始记录、回调和排除规则继续使用实际路径。`getPathStats("/users/42")` 可查询对应模板的合计。按实际路径统计可设置 `groupByRoute: false`。`maxPaths` 默认等于 `maxRecords`（1000），超过上限时移除最近最少使用的条目，包括未匹配路径。两个上限均需为正整数。
+
 零依赖的性能监控，一行代码启用：
 
 ```typescript
@@ -1210,21 +1284,59 @@ console.log(`P99: ${status.p99}ms, RPS: ${status.rps}`);
 - 采样率控制、路径排除
 - 自定义回调（onRequest/onSlowRequest）
 
+<a id="monitoring-retention"></a>
+
+**统计口径**　累计请求数、成功和失败次数、状态码、平均与极值统计从启动或最近一次重置开始，只计算已采样且未排除的请求。`maxRecords` 限制明细和百分位数的样本量。路径按 `maxPaths` 独立淘汰。
+
+RPS 按最近 10 个自然秒的请求数除以 10。1 分钟、5 分钟、1 小时和不超过一小时的整秒窗口使用秒级汇总，包含当前尚未结束的一秒，窗口边缘最多有不到一秒的误差。其他自定义窗口只查询仍保留的明细。监控回调失败会记录错误，业务响应照常返回。
+
 ## 🔧 运行时支持
 
+Node 和 Bun 使用同一个入口，不需要环境判断或手动设置适配器。
+
 ```typescript
-import { serve } from 'vafast';
-serve({ fetch: server.fetch, port: 3000 }, (info) => {
-  console.log(`🚀 Server running at http://localhost:${info.port}`);
+import { Server, defineRoutes, serve } from 'vafast';
+
+const app = new Server(defineRoutes([
+  { method: 'GET', path: '/users/:id', handler: ({ params }) => ({ id: params.id }) }
+]));
+
+const service = serve({ fetch: app.fetch, port: 3000 }, () => {
+  console.log('Listening on', service.port);
 });
+// 停机时可调用 await service.shutdown()。
 ```
 
-> 💡 `serve` 函数兼容 Bun 和 Node.js，代码无需修改即可跨运行时
+- `vafast` 与 `vafast/mod` 共用一套类型声明。通过包名导入时，Node 只加载 Node 适配器，Bun 选择 Bun 入口。未识别运行时条件的构建工具保留 Node 和 Bun 自动检测。跨平台打包时请为目标运行时配置解析条件，或将 `vafast` 设为外部依赖。
+- 在 Node 上使用 `node:http`，在 Bun 上自动使用 `Bun.serve`。两端共用 `bodyLimit`、`trustProxy`、`timeout.requestTimeout`、`onError` 和 `gracefulShutdown`。使用 `port: 0` 时在启动回调里读取分配的端口。
+- Bun 使用原生 HTTP 服务，所有请求经统一的 Fetch 处理器分发。动态路径参数保留原始编码，例如 `/items/a%20b` 的 `id` 为 `a%20b`。新增路由、覆盖路由和添加中间件在启动后也会生效。
+- 显式设置 `headersTimeout` 或 `keepAliveTimeout` 时使用 Node HTTP 适配器。Bun 下为 `service.server` 添加 `upgrade`、`connection` 等底层 HTTP 监听器时，原生服务停止接受新连接，由 Node HTTP 适配器在同一端口继续监听，已有请求可以完成。请在启动阶段注册这些监听器。
+- 深度依赖 Node 套接字、连接统计或 HTTP Server 扩展的服务可以在两个运行时统一从 `vafast/node-server` 导入 `serve`，从一开始就使用 Node HTTP 适配器，避免切换监听端口的短暂窗口。
+- Node 对框架创建的小文本和 JSON 直接写入响应。流、自定义 Response、已读取或锁定的正文仍走常规处理，不能靠手动设置 Content-Length 启用优化。
 
 **Bun 原生写法（仅限 Bun）：**
 ```typescript
 export default { port: 3000, fetch: server.fetch };
 ```
+
+### Cloudflare Workers、Deno 和其他 Fetch 运行时
+
+路由、中间件和校验逻辑可以与 Node、Bun 共用。Workers 接收标准的 `Request` 并返回 `Response`，入口只需导出 `fetch`。
+
+```typescript
+import { Server, defineRoutes } from 'vafast/web';
+
+const app = new Server(defineRoutes([
+  { method: 'GET', path: '/users/:id', handler: ({ params }) => ({ id: params.id }) }
+]));
+
+export default { fetch: app.fetch };
+```
+
+- 解析器启用 `workerd`、`edge-light`、`deno`、`worker` 或 `browser` 时，`vafast` 和 `vafast/mod` 自动选择 Web 入口。TypeScript 的 `customConditions` 需与打包器一致。显式导入 `vafast/web` 可以直接获得 Web 类型和实现。
+- Deno 本地监听使用 `Deno.serve(app.fetch)`。其他平台按各自约定导出请求函数。Web 入口无需 Node 兼容开关，使用 TypeBox 解释执行校验，不依赖动态代码生成。
+- Web 入口提供 HTTP 路由、中间件、参数解析、校验、API 描述和 SSE。监听端口、请求大小限制、连接超时和 WebSocket 升级由宿主管理。Web 入口不导出 `serve`、组件 SSR 和 Node 监控模块。
+- 读取路由元数据时使用 `app.getApiSpec()`、`handler: getApiSpec`、`getApiSpec(ctx)` 或 `getRouteRegistry(ctx.req)`。Web 环境没有隐式的当前应用，请保留原始请求对象，每次分发使用独立的 Request。
 
 ## 📚 文档
 
@@ -1255,22 +1367,7 @@ npm test
 
 ## 🚀 发布流程
 
-**一条命令完成发布：**
-
-```bash
-npm run release
-```
-
-**自动完成：**
-1. ✅ `bumpp` 交互式选择版本（patch/minor/major）
-2. ✅ 更新 `package.json` 版本号
-3. ✅ 创建 git commit + tag
-4. ✅ 推送到 GitHub
-5. ✅ GitHub Actions 自动触发：
-   - 构建 + 测试
-   - `changelogithub` 生成 Release Notes
-   - 创建 GitHub Release
-   - 发布到 npm（Trusted Publishing）
+在主分支提交功能改动后，用 `npm version patch --no-git-tag-version` 或明确的版本号更新包和锁文件，提交并推送到 main。运行 `npm run release` 推送与 package.json 一致的版本标签。GitHub Actions 校验版本、构建和测试，通过 npm Trusted Publishing 发布，回装验证后自动更新 CHANGELOG.md 和 GitHub Release。版本标签发布失败可在 Actions 中重跑。
 
 **Commit 规范（用于生成 changelog）：**
 

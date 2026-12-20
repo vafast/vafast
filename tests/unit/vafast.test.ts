@@ -11,7 +11,7 @@ describe("Vafast Server", () => {
       {
         method: "GET",
         path: "/test",
-        handler: (req) =>
+        handler: async (req) =>
           new Response("test", {
             headers: { "Content-Type": "text/plain; charset=utf-8" },
           }),
@@ -19,7 +19,7 @@ describe("Vafast Server", () => {
       {
         method: "POST",
         path: "/test",
-        handler: (req) =>
+        handler: async (req) =>
           new Response("post test", {
             headers: { "Content-Type": "text/plain; charset=utf-8" },
           }),
@@ -32,16 +32,18 @@ describe("Vafast Server", () => {
     expect(server).toBeInstanceOf(Server);
   });
 
-  it("应该处理 GET 请求", () => {
+  it("应该处理 GET 请求", async () => {
     const request = new Request("http://localhost/test", { method: "GET" });
-    const response = server.fetch(request);
-    expect(response).toBeDefined();
+    const response = await server.fetch(request);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("test");
   });
 
-  it("应该处理 POST 请求", () => {
+  it("应该处理 POST 请求", async () => {
     const request = new Request("http://localhost/test", { method: "POST" });
-    const response = server.fetch(request);
-    expect(response).toBeDefined();
+    const response = await server.fetch(request);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("post test");
   });
 
   it("应该为不存在的路由返回 404", async () => {

@@ -1,3 +1,7 @@
+import type { Method as HTTPMethod } from "./types";
+import type { SSEMeta, SSEEventWithMeta } from "./utils/sse";
+export type { SSEMeta, SSEEventWithMeta } from "./utils/sse";
+import { stringResponse } from "./utils/small-response";
 /**
  * 路由定义 - Schema 在路由级别定义，支持嵌套路由和中间件类型推断
  *
@@ -27,11 +31,13 @@
  */
 
 import type { TSchema, Static } from "@sinclair/typebox";
-import { parseBody, parseQuery, parseHeaders, parseCookies } from "./utils/parsers";
+import { responseHandlers } from "./utils/response-handlers";
+import { requestRegistry } from "./utils/route-registry";
+import { coerceQueryValue } from "./utils/query-coercion";
+import { parseRouteBody, parseQuery, parseHeaders, parseCookieHeader } from "./utils/parsers";
 import { validateAllSchemas, precompileSchemas } from "./utils/validators/validators";
 import { json } from "./utils/response";
-import { VafastError } from "./middleware";
-import { isValidationFailedError } from "./utils/validators/validation-errors";
+import { isVafastError } from "./middleware";
 
 // ============= SSE 事件类型（内联定义，避免循环依赖） =============
 
@@ -54,6 +60,8 @@ export type SSEGeneratorType<TSchema extends RouteSchema = RouteSchema> = (
 export interface RouteSchema {
   body?: TSchema;
   query?: TSchema;
+  /** 显式启用 Query 数字、布尔值及数组转换，默认关闭。 */
+  coerceQuery?: boolean;
   params?: TSchema;
   headers?: TSchema;
   cookies?: TSchema;
@@ -108,12 +116,11 @@ export interface HandlerContext<TSchema extends RouteSchema = RouteSchema> {
 
 /** Handler 上下文（带中间件注入的额外类型） */
 type HandlerContextWithExtra<TSchema extends RouteSchema, TExtra> =
-  HandlerContext<TSchema> & TExtra;
+  HandlerContext<TSchema> & Omit<TExtra, keyof HandlerContext | "locals"> & {
+    readonly locals: Readonly<TExtra>;
+  };
 
 // ============= 路由配置类型 =============
-
-/** HTTP 方法 */
-type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" | "HEAD";
 
 /** Handler 上下文类型（带中间件扩展） */
 type HandlerCtx<TSchema extends RouteSchema, TMiddleware extends readonly AnyMiddleware[]> =
@@ -232,7 +239,11 @@ export function defineMiddleware<TContext extends object = object>(
   // 包装成标准中间件签名
   const middleware = ((req: Request, originalNext: () => Promise<Response>) => {
     // 包装 next，接收上下文参数并存储到 req.__locals
+    let called = false;
     const nextWithContext = (ctx?: TContext): Promise<Response> => {
+      // Reject before a second call can overwrite the first request context.
+      if (called) return Promise.reject(new Error("next() called multiple times"));
+      called = true;
       if (ctx) {
         const target = req as unknown as { __locals?: object };
         target.__locals = { ...(target.__locals || {}), ...ctx };
@@ -251,87 +262,82 @@ export function defineMiddleware<TContext extends object = object>(
 function autoResponse(result: unknown): Response {
   if (result instanceof Response) return result;
   if (result === null || result === undefined) return new Response(null, { status: 204 });
-  if (typeof result === "string") {
-    return new Response(result, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
-  }
-  if (typeof result === "number" || typeof result === "boolean") {
-    return new Response(String(result), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  if (typeof result === "string" || typeof result === "number" || typeof result === "boolean") {
+    return stringResponse(String(result), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
   if (typeof result === "object") {
     const obj = result as Record<string, unknown>;
     if ("data" in obj && ("status" in obj || "headers" in obj)) {
-      const { data, status = 200, headers = {} } = obj;
+      const { data, status = 200, headers } = obj;
       if (data === null || data === undefined) {
         return new Response(null, { status: status === 200 ? 204 : (status as number), headers: headers as HeadersInit });
       }
-      return json(data, status as number, headers as Record<string, string>);
+      return json(data, status as number, headers as HeadersInit | undefined);
     }
     return json(result);
   }
   return new Response(null, { status: 204 });
 }
 
-/**
- * 构建 HandlerContext（公共逻辑，供普通 handler 和 SSE handler 复用）
- */
-async function buildHandlerContext<TSchema extends RouteSchema>(
-  req: Request,
-  schema: TSchema | undefined
-): Promise<HandlerContext<TSchema>> {
-  const query = parseQuery(req);
-  const headers = parseHeaders(req);
-  const cookies = parseCookies(req);
-  const params = ((req as unknown as Record<string, unknown>).params as Record<string, string>) || {};
+// Keep the original request even if the handler replaces ctx.req. Shared
+// accessors avoid a closure per request and can cache reads on frozen contexts.
+const queryInput = Symbol("queryInput");
+type QueryContext = { [queryInput]: { req: Request; value?: unknown } };
+const deferredQuery = {
+  enumerable: true,
+  configurable: true,
+  get(this: QueryContext) {
+    const input = this[queryInput];
+    if (!Object.hasOwn(input, "value")) input.value = parseQuery(input.req);
+    return input.value;
+  },
+  set(this: QueryContext, value: unknown) {
+    if (Object.isFrozen(this)) throw new TypeError("Cannot assign to frozen query");
+    this[queryInput].value = value;
+  },
+};
 
-  let body: unknown = undefined;
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    try {
-      body = await parseBody(req);
-    } catch {
-      // 忽略解析错误
-    }
-  }
-
-  const data = { body, query, params, headers, cookies };
-  if (schema && (schema.body || schema.query || schema.params || schema.headers || schema.cookies)) {
-    validateAllSchemas(schema, data);
-  }
-
-  // 获取中间件注入的上下文
-  const extraCtx = (req as unknown as { __locals?: unknown }).__locals || {};
-
-  return {
-    req,
-    body: body as HandlerContext<TSchema>["body"],
-    query: query as HandlerContext<TSchema>["query"],
-    params: params as HandlerContext<TSchema>["params"],
-    headers: headers as HandlerContext<TSchema>["headers"],
-    cookies: cookies as HandlerContext<TSchema>["cookies"],
-    ...extraCtx,
-  } as HandlerContext<TSchema>;
-}
-
-/** 创建包装后的 handler（普通路由） */
+/** 普通路由和 SSE 共用同一套输入解析、校验和响应转换。 */
 function wrapHandler<TSchema extends RouteSchema>(
   schema: TSchema | undefined,
   userHandler: (ctx: HandlerContext<TSchema>) => unknown | Promise<unknown>
 ): (req: Request) => Promise<Response> {
-  if (schema && (schema.body || schema.query || schema.params || schema.headers || schema.cookies)) {
-    precompileSchemas(schema);
-  }
+  if (schema) precompileSchemas(schema);
 
-  return async (req: Request): Promise<Response> => {
-    try {
-      const ctx = await buildHandlerContext(req, schema);
-      const result = await userHandler(ctx);
-      return autoResponse(result);
-    } catch (error) {
-      if (error instanceof VafastError || isValidationFailedError(error)) {
-        throw error;
-      }
-      return json({ code: 500, message: error instanceof Error ? error.message : "未知错误" }, 500);
+  const handle = async (req: Request): Promise<Response> => {
+    const locals = (req as Request & { __locals?: Record<string, unknown> }).__locals;
+    const headers = parseHeaders(req);
+    const cookies = parseCookieHeader(headers.cookie);
+    const params = ((req as unknown as Record<string, unknown>).params as Record<string, string>) || {};
+
+    let body: unknown = undefined;
+    // 中间件消费原始请求后可显式移交 body，仍须在交给 handler 前校验。
+    if (locals && Object.hasOwn(locals, "body") && req.bodyUsed) {
+      body = locals.body;
+    } else if (req.method !== "GET" && req.method !== "HEAD" && !req.bodyUsed) {
+      body = await parseRouteBody(req, headers["content-type"]);
     }
+
+    const data = { req, body, query: {} as unknown, params, headers, cookies, locals: locals ?? {} };
+    const ctx = locals ? { ...locals, ...data } : data;
+    if (schema?.query) {
+      const raw = parseQuery(req);
+      ctx.query = schema.coerceQuery ? coerceQueryValue(schema.query, raw) : raw;
+    } else if (req.url.includes("?")) {
+      Object.defineProperty(ctx, queryInput, { value: { req } });
+      Object.defineProperty(ctx, "query", deferredQuery);
+    }
+    if (schema) validateAllSchemas(schema, ctx);
+
+    const result = userHandler(ctx as HandlerContext<TSchema>);
+    // 同步返回的常规值直接序列化，Promise 和自定义 thenable 仍按标准等待。
+    if (result !== null && (typeof result === "object" || typeof result === "function") && "then" in result) {
+      return autoResponse(await result);
+    }
+    return autoResponse(result);
   };
+  responseHandlers.add(handle);
+  return handle;
 }
 
 /**
@@ -343,28 +349,6 @@ function wrapHandler<TSchema extends RouteSchema>(
  */
 type SSEHandlerFn<TSchema extends RouteSchema = RouteSchema> = 
   (ctx: HandlerContext<TSchema>) => Promise<Response>;
-
-/**
- * SSE 元数据接口（用于高级场景）
- */
-export interface SSEMeta {
-  /** SSE 事件名称 */
-  event?: string;
-  /** SSE 事件 ID */
-  id?: string;
-  /** SSE 重试间隔（毫秒） */
-  retry?: number;
-}
-
-/**
- * 带元数据的 SSE 事件（高级用法）
- */
-export interface SSEEventWithMeta<T = unknown> {
-  /** SSE 元数据标记 */
-  __sse__: SSEMeta;
-  /** 事件数据 */
-  data: T;
-}
 
 /**
  * 创建带元数据的 SSE 事件
@@ -435,24 +419,39 @@ function wrapGeneratorToSSEHandler<TSchema extends RouteSchema>(
   generator: (ctx: HandlerContext<TSchema>) => AsyncGenerator<unknown, void, unknown>
 ): SSEHandlerFn<TSchema> {
   return async (ctx: HandlerContext<TSchema>): Promise<Response> => {
-    const stream = new ReadableStream({
-      async start(controller) {
-        const encoder = new TextEncoder();
+    const iterator = generator(ctx);
+    // 流的下一次 pull / cancel 可能由另一个异步上下文发起。
+    const registry = requestRegistry.getStore();
+    const read = () => iterator.next();
+    const close = () => iterator.return();
+    const finish = () => registry ? requestRegistry.run(registry, close) : close();
+    const encoder = new TextEncoder();
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
         try {
-          for await (const event of generator(ctx)) {
-            controller.enqueue(encoder.encode(formatSSEEvent(event)));
+          const event = await (registry ? requestRegistry.run(registry, read) : read());
+          if (cancelled) return;
+          if (event.done) {
+            controller.close();
+            return;
           }
+          controller.enqueue(encoder.encode(formatSSEEvent(event.value)));
         } catch (error) {
-          // 使用高级模式发送错误事件
-          const errorEvent = formatSSEEvent({
-            __sse__: { event: 'error' },
-            data: { error: error instanceof Error ? error.message : '未知错误' }
-          });
-          controller.enqueue(encoder.encode(errorEvent));
-        } finally {
+          if (cancelled) return;
+          const expose = isVafastError(error) && error.expose;
+          if (!expose) console.error("SSE handler failed:", error);
+          const message = expose ? error.message : "出现了一些问题";
+          controller.enqueue(encoder.encode(formatSSEEvent(sse({ event: "error" }, { error: message }))));
           controller.close();
+          // 序列化失败时生成器可能仍停在 yield。
+          await finish();
         }
-      }
+      },
+      async cancel() {
+        cancelled = true;
+        await finish();
+      },
     });
 
     return new Response(stream, {
@@ -463,41 +462,6 @@ function wrapGeneratorToSSEHandler<TSchema extends RouteSchema>(
         'X-Accel-Buffering': 'no',
       }
     });
-  };
-}
-
-/**
- * 创建 SSE handler 的请求包装器
- * 
- * SSE handler 与普通 handler 使用相同的上下文构建流程（buildHandlerContext），
- * 确保：
- * - body/query/params 解析一致
- * - schema 验证统一
- * - 中间件注入的上下文（如 userInfo）自动可用
- * - 错误处理统一
- * 
- * 唯一区别：SSE handler 返回的是 SSE Stream Response，而非普通 JSON Response
- */
-function wrapSSEHandler<TSchema extends RouteSchema>(
-  schema: TSchema | undefined,
-  sseHandler: SSEHandlerFn<TSchema>
-): (req: Request) => Promise<Response> {
-  if (schema && (schema.body || schema.query || schema.params || schema.headers || schema.cookies)) {
-    precompileSchemas(schema);
-  }
-
-  return async (req: Request): Promise<Response> => {
-    try {
-      // 与普通 handler 使用相同的上下文构建逻辑
-      const ctx = await buildHandlerContext(req, schema);
-      // SSE handler 返回 SSE Stream Response
-      return await sseHandler(ctx);
-    } catch (error) {
-      if (error instanceof VafastError || isValidationFailedError(error)) {
-        throw error;
-      }
-      return json({ code: 500, message: error instanceof Error ? error.message : "未知错误" }, 500);
-    }
   };
 }
 
@@ -582,23 +546,7 @@ export function defineRoute<
 /**
  * defineRoute 实现
  */
-export function defineRoute(config: {
-  readonly method?: HTTPMethod;
-  readonly path: string;
-  readonly name?: string;
-  readonly description?: string;
-  readonly schema?: RouteSchema;
-  readonly sse?: boolean;
-  readonly context?: object;
-  readonly handler?: (ctx: HandlerContext<RouteSchema>) => unknown | Promise<unknown> | AsyncGenerator<unknown, void, unknown>;
-  readonly middleware?: readonly AnyMiddleware[];
-  readonly children?: ReadonlyArray<RouteConfigResult>;
-  readonly docs?: {
-    tags?: string[];
-    security?: unknown[];
-    responses?: Record<string, unknown>;
-  };
-}): RouteConfigResult {
+export function defineRoute(config: object): RouteConfigResult {
   return config as RouteConfigResult;
 }
 
@@ -732,7 +680,7 @@ function flattenRoutes(
         schema: route.schema,
         sse: isSSE || undefined,  // SSE 标记
         handler: isSSE 
-          ? wrapSSEHandler(route.schema, wrapGeneratorToSSEHandler(route.handler as (ctx: HandlerContext<RouteSchema>) => AsyncGenerator<SSEEventType<unknown>, void, unknown>))
+          ? wrapHandler(route.schema, wrapGeneratorToSSEHandler(route.handler as (ctx: HandlerContext<RouteSchema>) => AsyncGenerator<SSEEventType<unknown>, void, unknown>))
           : wrapHandler(route.schema, route.handler as (ctx: HandlerContext<RouteSchema>) => unknown),
         middleware: mergedMiddleware.length > 0 ? mergedMiddleware : undefined,
         docs: route.docs,

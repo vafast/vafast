@@ -1,143 +1,60 @@
-# Vafast 性能基准测试
+# Vafast 基准测试
 
-科学的基准测试套件，使用最佳实践进行性能测量。
+[Node 固定 JSON 后续排查](results/2026-12-20/node-json/README.md) 记录统一依赖后的对照、请求对象分配和最终 HTTP 数据。
 
-## 📁 目录结构
+[架构修订复测](results/2026-12-20/review/README.md) 包含逐项开关对照、交叉复测和最终工作树对比。
 
-```
-benchmarks/
-├── lib/                    # 测试工具库
-│   └── bench.ts            # 科学的基准测试工具
-├── micro/                  # 微基准测试 (单个组件)
-│   ├── router.bench.ts     # 路由器性能
-│   ├── handler.bench.ts    # 处理器性能
-│   └── server.bench.ts     # 服务器端到端性能
-├── macro/                  # 宏基准测试 (完整场景)
-│   └── http.bench.ts       # HTTP 请求处理
-├── performance-regression.test.ts  # 性能回归测试
-└── README.md
+[2026-12-20 测试记录和逐轮数据](results/2026-12-20/README.md) 包含本地未发布构建、跨框架 HTTP、并行计算、内存和业务兼容性检查。单进程跨框架压测由 [vafast-benchmarks](https://github.com/vafast/vafast-benchmarks) 维护。两个仓库的变更均需取对应版本才能复跑。
+
+## 快速检查
+
+建议使用 Node 22.18+、Bun 1.5 和 npm。HTTP 回归还需要 PATH 中的 wrk。
+
+```sh
+npm ci
+npm run build
+npm run bench:check
 ```
 
-## 🔬 测试方法论
+快速检查会编译基准代码，并在 Node 和 Bun 各执行一遍全部进程内场景。只验证功能，忽略计时结果。HTTP 驱动另行运行。框架正确性检查见 [tests](../tests/README.md)。
 
-### 科学的基准测试
+## 进程内测量
 
-我们的测试工具遵循基准测试最佳实践：
-
-1. **预热阶段** - 消除 JIT 编译和缓存影响
-2. **多轮运行** - 默认 10 轮，取统计值
-3. **统计分析** - 计算 mean, median, P95, P99, stdDev
-4. **GC 控制** - 每轮之间尝试触发 GC
-
-### 测量指标
-
-- **ops/sec** - 每秒操作数
-- **ns/op** - 单次操作耗时（纳秒）
-- **stdDev** - 标准差（衡量稳定性）
-- **P95/P99** - 尾部延迟
-
-## 🚀 运行方式
-
-```bash
-# 运行微基准测试
-npm run benchmarks/micro/router.bench.ts
-npm run benchmarks/micro/handler.bench.ts
-npm run benchmarks/micro/server.bench.ts
-
-# 运行宏基准测试
-npm run benchmarks/macro/http.bench.ts
-
-# 运行性能回归测试 (CI/CD 用)
-npm run vitest run benchmarks/
+```sh
+npm run bench
+npm run bench:bun
 ```
 
-## 📊 测试类型
+每个文件在独立进程运行。默认预热 1,000 次，正式运行 10 轮，输出每轮操作速率和平均耗时的中位数。计时前检查状态码和预期响应。请求体每次重新构造。
 
-### 微基准测试 (Micro)
+| 文件 | 范围 |
+|---|---|
+| [router](micro/router.bench.ts) | 直接测源码 RadixRouter，同步注册、静态、动态、多参数、通配符、未命中和轮换 ID |
+| [parsers](micro/parsers.bench.ts) | 复用同一输入比较 Query、Cookie、单个 Cookie 读取，功能测试只校验解析结果 |
+| [handler](micro/handler.bench.ts) | 构建包的 defineRoutes 处理器，普通值、Response、Query 与 Body 校验 |
+| [server](micro/server.bench.ts) | Server.fetch，包含 Request 构造、中间件、401、404 和 405 |
+| [http](macro/http.bench.ts) | 进程内模拟 API。混合场景每批 200 个请求，预热 2 批，每轮 20 批，单位为批次/秒 |
+| [middleware](micro/middleware.bench.mjs) | 每个场景预热 5 轮，再计时 11 轮，每轮 20,000 次，输出整轮毫秒数 |
 
-测试单个组件的性能：
+`simple` 和 `four` 复用 GET 请求，分别为零层和四层全局中间件。这两项包含重复分发的隔离开销，普通网络请求更接近 fresh。`fresh` 和 `onion` 每次新建请求，后者还会在返回时逐层添加响应头。可单独测指定构建。进程内 ops/s 无法直接换算成网络 RPS。
 
-| 测试 | 目标 | 说明 |
-|------|------|------|
-| router.bench.ts | RadixRouter | 路由匹配、注册、缓存效果 |
-| handler.bench.ts | createHandler | 处理器创建、响应转换 |
-| server.bench.ts | Server.fetch | 端到端请求处理 |
-
-### 宏基准测试 (Macro)
-
-测试真实应用场景：
-
-| 测试 | 说明 |
-|------|------|
-| http.bench.ts | 模拟真实 HTTP 请求、并发、混合负载 |
-
-### 回归测试
-
-确保性能不退化：
-
-```typescript
-// 阈值配置示例
-const THRESHOLDS = {
-  routerStaticMatch: 0.005,  // < 5µs
-  serverSimpleRequest: 0.05, // < 50µs
-};
+```sh
+node benchmarks/micro/middleware.bench.mjs local four 20000 11
+bun benchmarks/micro/middleware.bench.mjs ./dist/index.bun.mjs onion 20000 11
 ```
 
-## 📈 性能目标
+## 真实 HTTP 回归
 
-| 场景 | 目标 |
-|------|------|
-| 静态路由匹配 | > 200K ops/sec |
-| 动态参数匹配 | > 100K ops/sec |
-| 简单请求处理 | > 50K ops/sec |
-| Schema 验证请求 | > 10K ops/sec |
-
-## 🧪 使用测试工具
-
-```typescript
-import { BenchSuite, bench, printResult } from "./lib/bench";
-
-// 方式 1: 单个测试
-const result = await bench(
-  { name: "我的测试", iterations: 10000 },
-  () => {
-    // 被测代码
-  }
-);
-printResult(result);
-
-// 方式 2: 测试套件
-const suite = new BenchSuite("我的套件");
-await suite.add({ name: "测试 A" }, () => { /* ... */ });
-await suite.add({ name: "测试 B" }, () => { /* ... */ });
-suite.print();
+```sh
+BENCH_OUTPUT=out.jsonl npm run bench:http -- node
+BENCH_OUTPUT=out.jsonl npm run bench:http -- bun
+# 可选第二个参数为已经构建的对照入口，需能独立解析依赖
+npm run bench:http -- node ../baseline/dist/index.node.mjs
+npm run bench:http -- bun ../baseline/dist/index.bun.mjs
 ```
 
-## 📝 测试配置
+Node 启动驱动，工作进程按各自包条件加载 `vafast`，使用相同的 `serve()`。旧构建只有通用入口时可传入其 `dist/index.mjs`。固定 JSON 每次创建对象，动态接口读取 ID 并做四层请求头检查。先验证两个不同 ID 及每层单独返回 403 的响应。wrk 使用 2 线程、32 连接，预热 2 秒后跑 3 轮，每轮 3 秒。对照构建与当前构建交替受压。
 
-```typescript
-interface BenchConfig {
-  name: string;      // 测试名称
-  warmup?: number;   // 预热次数 (默认 1000)
-  iterations?: number; // 每轮迭代次数 (默认 10000)
-  rounds?: number;   // 运行轮数 (默认 10)
-}
-```
+RPS 和 P99 取三轮各自的中位数，峰值 RSS 取服务进程每 100 ms 自采样的正式轮次最大值。输出 JSONL 包含 wrk 原文。请求错误、启动失败、缺失采样或响应不符合预期均使任务失败。[HTTP performance 工作流](../.github/workflows/http-performance.yml) 对吞吐下降超过 15% 或峰值 RSS 上升超过 25% 给出复测警告。
 
-## ⚠️ 注意事项
-
-1. **避免在测试中创建对象** - 会影响 GC
-2. **使用相同的输入** - 确保公平对比
-3. **多次运行** - 单次结果可能不准确
-4. **关注 P99** - 尾部延迟很重要
-5. **隔离环境** - 关闭其他程序
-
-## 🔄 CI/CD 集成
-
-性能回归测试可作为 CI/CD 的一部分：
-
-```yaml
-# .github/workflows/benchmark.yml
-- name: Run performance tests
-  run: npm test benchmarks/performance-regression.test.ts
-```
+[serve-compare.ts](serve-compare.ts) 仅比较 Bun 内的两个原始 HTTP API，不加载框架。

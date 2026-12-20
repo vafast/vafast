@@ -314,57 +314,26 @@ describe("parseFile GET/HEAD 请求防御", () => {
  * 参考：AWS S3、阿里云 OSS 等主流云存储都支持 POST 和 PUT
  */
 describe("文件上传 HTTP 方法支持", () => {
-  // 创建模拟的 multipart/form-data 请求
-  function createFormDataRequest(method: string): Request {
-    const formData = new FormData();
-    formData.append("name", "test");
-    
-    return new Request("http://localhost:3000/api/upload", {
-      method,
-      body: formData,
-    });
-  }
+  it.each(["POST", "PUT", "PATCH", "DELETE"])(
+    "%s 请求应完整解析表单字段和文件",
+    async (method) => {
+      const form = new FormData();
+      form.append("name", "test");
+      form.append("file", new Blob(["hello"], { type: "text/plain" }), "a.txt");
+      const request = new Request("http://localhost:3000/api/upload", {
+        method,
+        body: form,
+      });
 
-  it("POST 请求应该能正常调用 parseFormData（不抛出方法错误）", async () => {
-    const postRequest = createFormDataRequest("POST");
-    
-    // POST 请求应该能通过方法检查，进入格式解析阶段
-    // 这里只验证不会因为 HTTP 方法而抛出错误
-    try {
-      await parseFormData(postRequest);
-    } catch (error) {
-      // 如果有错误，不应该是 GET/HEAD 相关的错误
-      expect((error as Error).message).not.toContain("GET/HEAD");
-    }
-  });
-
-  it("PUT 请求应该能正常调用 parseFormData（不抛出方法错误）", async () => {
-    const putRequest = createFormDataRequest("PUT");
-    
-    try {
-      await parseFormData(putRequest);
-    } catch (error) {
-      expect((error as Error).message).not.toContain("GET/HEAD");
-    }
-  });
-
-  it("PATCH 请求应该能正常调用 parseFormData（不抛出方法错误）", async () => {
-    const patchRequest = createFormDataRequest("PATCH");
-    
-    try {
-      await parseFormData(patchRequest);
-    } catch (error) {
-      expect((error as Error).message).not.toContain("GET/HEAD");
-    }
-  });
-
-  it("DELETE 请求应该能正常调用 parseFormData（不抛出方法错误）", async () => {
-    const deleteRequest = createFormDataRequest("DELETE");
-    
-    try {
-      await parseFormData(deleteRequest);
-    } catch (error) {
-      expect((error as Error).message).not.toContain("GET/HEAD");
-    }
-  });
+      const { fields, files } = await parseFormData(request);
+      expect(fields).toEqual({ name: "test" });
+      // Bun 的原生 multipart 解析会为纯文本附加 UTF-8 字符集。
+      expect(files.file).toMatchObject({
+        name: "a.txt",
+        type: expect.stringMatching(/^text\/plain(?:;\s*charset=utf-8)?$/i),
+        size: 5,
+      });
+      expect(new TextDecoder().decode(files.file.data)).toBe("hello");
+    },
+  );
 });

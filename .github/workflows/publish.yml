@@ -2,37 +2,106 @@ name: Release & Publish
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
 
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
 permissions:
-  id-token: write # npm OIDC
-  contents: write # 创建 Release
+  contents: read
 
 jobs:
-  release:
+  verify:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # changelogithub 需要完整 git 历史
-
-      - uses: actions/setup-node@v4
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-
-      - run: npm install
-
-      - run: npm run type-check
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - run: node .github/release.mjs check
+      - run: npm ci
       - run: npm run build
-      - run: npm run test
+      - run: npm run type-check
+      - run: npm test
+      - run: npm run test:package --if-present
+      - run: npm run test:bun
+      - name: Pack tested build
+        run: |
+          mv "$(npm pack --silent --ignore-scripts)" "$RUNNER_TEMP/package.tgz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package.tgz
+          if-no-files-found: error
+          overwrite: true
 
-      # 自动生成 changelog 并创建 GitHub Release
-      - run: npx changelogithub
+  publish:
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}
+      - name: Publish with npm OIDC and verify installed package
+        run: node .github/release.mjs publish
+
+  changelog:
+    needs: publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Update changelog and GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # 发布到 npm
-      - run: npm publish
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node .github/release.mjs notes
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): update changelog $GITHUB_REF_NAME"
+            git rebase origin/main
+            git push origin HEAD:main
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

@@ -27,6 +27,10 @@ export interface MonitoringConfig {
   slowThreshold?: number;
   /** 最大记录数，默认 1000 */
   maxRecords?: number;
+  /** 路径统计条目上限，默认与 maxRecords 相同，达到后淘汰最久未访问的路径 */
+  maxPaths?: number;
+  /** 默认按路由模板聚合，设为 false 时按实际路径聚合 */
+  groupByRoute?: boolean;
   /** 采样率 0-1，默认 1（全部记录） */
   samplingRate?: number;
   /** 排除的路径（不记录） */
@@ -145,7 +149,7 @@ export interface MonitoringStatus {
 export interface MonitoredServer extends Server {
   getMonitoringStatus(): MonitoringStatus;
   getMonitoringMetrics(): MonitoringMetrics[];
-  getPathStats(path: string): PathStats | undefined;
+  getPathStats(path: string, method?: string): PathStats | undefined;
   getTimeWindowStats(windowMs: number): TimeWindowStats;
   getRPS(): number;
   getStatusCodeDistribution(): StatusCodeDistribution;
@@ -161,7 +165,7 @@ const ONE_HOUR = 60 * 60 * 1000;
 // ========== 环形缓冲区 ==========
 
 function createRingBuffer<T>(capacity: number) {
-  const buffer: T[] = new Array(capacity);
+  const buffer: T[] = [];
   let head = 0;
   let size = 0;
 
@@ -181,18 +185,12 @@ function createRingBuffer<T>(capacity: number) {
       return [...buffer.slice(start), ...buffer.slice(0, start)];
     },
 
-    getSize: () => size,
-
     clear() {
+      buffer.length = 0;
       head = 0;
       size = 0;
     },
-
-    recent(n: number): T[] {
-      const arr = this.toArray();
-      return arr.slice(-n);
-    },
-    };
+  };
 }
 
 // ========== 工具函数 ==========
@@ -211,7 +209,7 @@ function getMemoryInfo(): MemoryInfo {
 
 function formatMemory(bytes: number): string {
   return (bytes / 1024 / 1024).toFixed(2) + "MB";
-    }
+}
 
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -226,7 +224,7 @@ function shouldExclude(path: string, excludePaths: string[]): boolean {
       path.startsWith(p + "/") ||
       (p.endsWith("*") && path.startsWith(p.slice(0, -1)))
   );
-    }
+}
 
 function getStatusCodeCategory(code: number): "2xx" | "3xx" | "4xx" | "5xx" {
   if (code >= 200 && code < 300) return "2xx";
@@ -239,88 +237,113 @@ function getStatusCodeCategory(code: number): "2xx" | "3xx" | "4xx" | "5xx" {
 
 function createMonitorState(config: Required<MonitoringConfig>) {
   const buffer = createRingBuffer<MonitoringMetrics>(config.maxRecords);
-  const pathStats = new Map<string, PathStats>();
+  type MethodStats = Omit<PathStats, "avgTime">;
+  const pathStats = new Map<string, Map<string, MethodStats>>();
+  const verbs = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+
+  function aggregate(keys: string[], method?: string): PathStats | undefined {
+    const result = { count: 0, totalTime: 0, avgTime: 0, minTime: Infinity, maxTime: 0, errorCount: 0 };
+    for (const key of keys) {
+      const bucket = pathStats.get(key);
+      if (!bucket) continue;
+      for (const [verb, stats] of bucket) {
+        if (method && verb !== method) continue;
+        result.count += stats.count;
+        result.totalTime += stats.totalTime;
+        result.minTime = Math.min(result.minTime, stats.minTime);
+        result.maxTime = Math.max(result.maxTime, stats.maxTime);
+        result.errorCount += stats.errorCount;
+      }
+    }
+    if (!result.count) return;
+    result.avgTime = result.totalTime / result.count;
+    return result;
+  }
   const startTime = Date.now();
 
-  /** 获取时间窗口内的指标 */
-  function getMetricsInWindow(windowMs: number): MonitoringMetrics[] {
-    const now = Date.now();
-    const cutoff = now - windowMs;
-    return buffer.toArray().filter((m) => m.timestamp >= cutoff);
+  // One slot per UTC second for one hour, independent of detail retention.
+  type Bucket = { second: number; count: number; failed: number; time: number };
+  const seconds: Bucket[] = [];
+  const capacity = ONE_HOUR / 1000;
+  const counters = () => ({
+    count: 0, failed: 0, time: 0, min: Infinity, max: 0,
+    codes: { "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, detail: {} } as StatusCodeDistribution,
+  });
+  let totals = counters();
+
+  function record(m: MonitoringMetrics) {
+    const second = Math.floor(m.timestamp / 1000);
+    const slot = second % capacity;
+    let bucket = seconds[slot];
+    if (bucket?.second !== second) {
+      bucket = seconds[slot] = { second, count: 0, failed: 0, time: 0 };
+    }
+    bucket.count++;
+    totals.count++;
+    if (m.statusCode >= 400) {
+      bucket.failed++;
+      totals.failed++;
+    }
+    bucket.time += m.totalTime;
+    totals.time += m.totalTime;
+    totals.min = Math.min(totals.min, m.totalTime);
+    totals.max = Math.max(totals.max, m.totalTime);
+    const codes = totals.codes;
+    codes[getStatusCodeCategory(m.statusCode)]++;
+    codes.detail[m.statusCode] = (codes.detail[m.statusCode] ?? 0) + 1;
   }
 
-  /** 计算时间窗口统计 */
   function calcTimeWindowStats(windowMs: number): TimeWindowStats {
-    const metrics = getMetricsInWindow(windowMs);
-    const count = metrics.length;
-
-    if (count === 0) {
-      return {
-        requests: 0,
-        successful: 0,
-        failed: 0,
-        errorRate: 0,
-        avgTime: 0,
-        rps: 0,
-      };
+    const now = Date.now();
+    const second = Math.floor(now / 1000);
+    let count = 0, failed = 0, time = 0;
+    if (windowMs >= 1000 && windowMs <= ONE_HOUR && windowMs % 1000 === 0) {
+      for (let i = 0; i < windowMs / 1000; i++) {
+        const bucket = seconds[(second - i) % capacity];
+        if (bucket?.second !== second - i) continue;
+        count += bucket.count;
+        failed += bucket.failed;
+        time += bucket.time;
+      }
+    } else {
+      // Retain the detail-based API for custom subsecond or longer windows.
+      for (const m of buffer.toArray()) {
+        if (m.timestamp < now - windowMs) continue;
+        count++;
+        if (m.statusCode >= 400) failed++;
+        time += m.totalTime;
+      }
     }
-
-    const successful = metrics.filter((m) => m.statusCode < 400).length;
-    const failed = count - successful;
-    const avgTime = metrics.reduce((sum, m) => sum + m.totalTime, 0) / count;
-
-    // 计算实际时间跨度（用于 RPS）
-    const timestamps = metrics.map((m) => m.timestamp);
-    const actualWindow = Math.max(...timestamps) - Math.min(...timestamps);
-    const effectiveWindow = Math.max(actualWindow, 1000); // 至少 1 秒
-    const rps = (count / effectiveWindow) * 1000;
-
     return {
       requests: count,
-      successful,
+      successful: count - failed,
       failed,
-      errorRate: failed / count,
-      avgTime: Number(avgTime.toFixed(2)),
-      rps: Number(rps.toFixed(2)),
+      errorRate: count ? Number((failed / count).toFixed(4)) : 0,
+      avgTime: count ? Number((time / count).toFixed(2)) : 0,
+      rps: windowMs > 0 ? Number((count * 1000 / windowMs).toFixed(2)) : 0,
     };
   }
 
-  /** 计算状态码分布 */
   function calcStatusCodeDistribution(): StatusCodeDistribution {
-    const metrics = buffer.toArray();
-    const dist: StatusCodeDistribution = {
-      "2xx": 0,
-      "3xx": 0,
-      "4xx": 0,
-      "5xx": 0,
-      detail: {},
-    };
-
-    for (const m of metrics) {
-      const category = getStatusCodeCategory(m.statusCode);
-      dist[category]++;
-      dist.detail[m.statusCode] = (dist.detail[m.statusCode] || 0) + 1;
-    }
-
-    return dist;
+    return { ...totals.codes, detail: { ...totals.codes.detail } };
   }
 
-  /** 计算当前 RPS（基于最近 10 秒） */
   function calcCurrentRPS(): number {
-    const metrics = getMetricsInWindow(10000); // 最近 10 秒
-    if (metrics.length === 0) return 0;
-    return Number((metrics.length / 10).toFixed(2));
+    return calcTimeWindowStats(10000).rps;
   }
 
   return {
-    addMetrics(m: MonitoringMetrics) {
+    addMetrics(m: MonitoringMetrics, key: string) {
+      record(m);
       buffer.push(m);
 
       // 更新路径统计
-      const stats = pathStats.get(m.path) || {
+      const bucket = pathStats.get(key) ?? new Map<string, MethodStats>();
+      // Bound arbitrary extension verbs from invalid requests as well.
+      const verb = verbs.has(m.method) ? m.method : "*";
+      const stats = bucket.get(verb) || {
         count: 0,
         totalTime: 0,
-        avgTime: 0,
         minTime: Infinity,
         maxTime: 0,
         errorCount: 0,
@@ -328,17 +351,21 @@ function createMonitorState(config: Required<MonitoringConfig>) {
 
       stats.count++;
       stats.totalTime += m.totalTime;
-      stats.avgTime = stats.totalTime / stats.count;
       stats.minTime = Math.min(stats.minTime, m.totalTime);
       stats.maxTime = Math.max(stats.maxTime, m.totalTime);
       if (m.statusCode >= 400) stats.errorCount++;
 
-      pathStats.set(m.path, stats);
+      pathStats.delete(key);
+      if (pathStats.size >= config.maxPaths) {
+        pathStats.delete(pathStats.keys().next().value!);
+      }
+      bucket.set(verb, stats);
+      pathStats.set(key, bucket);
     },
 
     getMetrics: () => buffer.toArray(),
 
-    getPathStats: (path: string) => pathStats.get(path),
+    getPathStats: aggregate,
 
     getTimeWindowStats: calcTimeWindowStats,
 
@@ -348,67 +375,37 @@ function createMonitorState(config: Required<MonitoringConfig>) {
 
     reset() {
       buffer.clear();
+      seconds.length = 0;
+      totals = counters();
       pathStats.clear();
     },
 
     getStatus(): MonitoringStatus {
       const metrics = buffer.toArray();
-      const total = metrics.length;
-
-      if (total === 0) {
-        return {
-          enabled: config.enabled,
-          uptime: Date.now() - startTime,
-          totalRequests: 0,
-          successfulRequests: 0,
-          failedRequests: 0,
-          errorRate: 0,
-          avgResponseTime: 0,
-          p50: 0,
-          p95: 0,
-          p99: 0,
-          minTime: 0,
-          maxTime: 0,
-          rps: 0,
-          statusCodes: { "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, detail: {} },
-          timeWindows: {
-            last1min: { requests: 0, successful: 0, failed: 0, errorRate: 0, avgTime: 0, rps: 0 },
-            last5min: { requests: 0, successful: 0, failed: 0, errorRate: 0, avgTime: 0, rps: 0 },
-            last1hour: { requests: 0, successful: 0, failed: 0, errorRate: 0, avgTime: 0, rps: 0 },
-          },
-          byPath: {},
-          memoryUsage: { heapUsed: formatMemory(0), heapTotal: formatMemory(0) },
-          recentRequests: [],
-        };
-      }
-
-      const successful = metrics.filter((m) => m.statusCode < 400).length;
-      const failed = total - successful;
-
-      const times = metrics.map((m) => m.totalTime);
-      const sortedTimes = [...times].sort((a, b) => a - b);
-      const avgTime = times.reduce((a, b) => a + b, 0) / total;
+      const { count: total, failed } = totals;
+      const sortedTimes = metrics.map((m) => m.totalTime).sort((a, b) => a - b);
+      const avgTime = total ? totals.time / total : 0;
 
       const mem = getMemoryInfo();
 
       const byPath: Record<string, PathStats> = {};
-      pathStats.forEach((stats, path) => {
-        byPath[path] = { ...stats, minTime: stats.minTime === Infinity ? 0 : stats.minTime };
+      pathStats.forEach((_, path) => {
+        byPath[path] = aggregate([path])!;
       });
 
       return {
         enabled: config.enabled,
         uptime: Date.now() - startTime,
         totalRequests: total,
-        successfulRequests: successful,
+        successfulRequests: total - failed,
         failedRequests: failed,
-        errorRate: Number((failed / total).toFixed(4)),
+        errorRate: total ? Number((failed / total).toFixed(4)) : 0,
         avgResponseTime: Number(avgTime.toFixed(2)),
         p50: Number(percentile(sortedTimes, 50).toFixed(2)),
         p95: Number(percentile(sortedTimes, 95).toFixed(2)),
         p99: Number(percentile(sortedTimes, 99).toFixed(2)),
-        minTime: Number(sortedTimes[0].toFixed(2)),
-        maxTime: Number(sortedTimes[sortedTimes.length - 1].toFixed(2)),
+        minTime: total ? Number(totals.min.toFixed(2)) : 0,
+        maxTime: Number(totals.max.toFixed(2)),
         rps: calcCurrentRPS(),
         statusCodes: calcStatusCodeDistribution(),
         timeWindows: {
@@ -421,13 +418,27 @@ function createMonitorState(config: Required<MonitoringConfig>) {
           heapUsed: formatMemory(mem.heapUsed),
           heapTotal: formatMemory(mem.heapTotal),
         },
-        recentRequests: buffer.recent(5),
+        recentRequests: metrics.slice(-5),
       };
     },
   };
 }
 
 // ========== 日志输出 ==========
+
+// Observers cannot replace a completed response or block another observer.
+function notify(callback: (metrics: MonitoringMetrics) => unknown, metrics: MonitoringMetrics) {
+  try {
+    const result = callback(metrics);
+    if (result) void Promise.resolve(result).catch(reportObserverError);
+  } catch (error) {
+    reportObserverError(error);
+  }
+}
+
+function reportObserverError(error: unknown) {
+  console.error("Monitoring callback failed", error);
+}
 
 function logRequest(
   metrics: MonitoringMetrics,
@@ -442,7 +453,7 @@ function logRequest(
   console.log(
     `${status} ${metrics.method} ${metrics.path} - ${metrics.statusCode} (${speed} ${metrics.totalTime.toFixed(2)}ms)`
   );
-    }
+}
 
 // ========== 主函数 ==========
 
@@ -451,6 +462,8 @@ const defaultConfig: Required<MonitoringConfig> = {
   console: true,
   slowThreshold: 1000,
   maxRecords: 1000,
+  maxPaths: 1000,
+  groupByRoute: true,
   samplingRate: 1,
   excludePaths: [],
   tags: { framework: "vafast" },
@@ -488,6 +501,14 @@ export function withMonitoring(
   config: MonitoringConfig = {}
 ): MonitoredServer {
   const finalConfig = { ...defaultConfig, ...config };
+  finalConfig.maxPaths = config.maxPaths ?? finalConfig.maxRecords;
+  for (const key of ["maxRecords", "maxPaths"] as const) {
+    if (!Number.isSafeInteger(finalConfig[key]) || finalConfig[key] < 1) {
+      throw new RangeError(key + " must be a positive integer");
+    }
+  }
+  const statsKey = (path: string, method?: string) =>
+    finalConfig.groupByRoute ? server.getRoutePattern(path, method) ?? path : path;
   const state = createMonitorState(finalConfig);
   const originalFetch = server.fetch.bind(server);
 
@@ -512,7 +533,7 @@ export function withMonitoring(
       return originalFetch(req);
     }
 
-    if (finalConfig.samplingRate < 1 && Math.random() > finalConfig.samplingRate) {
+    if (finalConfig.samplingRate <= 0 || (finalConfig.samplingRate < 1 && Math.random() >= finalConfig.samplingRate)) {
       return originalFetch(req);
     }
 
@@ -537,27 +558,35 @@ export function withMonitoring(
         memoryUsage: getMemoryInfo(),
       };
 
-      state.addMetrics(metrics);
+      state.addMetrics(metrics, statsKey(pathname, method));
       logRequest(metrics, finalConfig.slowThreshold, finalConfig.console);
 
-      finalConfig.onRequest(metrics);
+      notify(finalConfig.onRequest, metrics);
       if (totalTime > finalConfig.slowThreshold) {
-        finalConfig.onSlowRequest(metrics);
+        notify(finalConfig.onSlowRequest, metrics);
       }
     }
   };
 
-  return {
-    ...server,
+  return Object.assign(Object.create(server), {
     fetch: monitoredFetch,
+    use: server.use.bind(server),
+    addRoute: server.addRoute.bind(server),
+    addRoutes: server.addRoutes.bind(server),
     getMonitoringStatus: state.getStatus,
     getMonitoringMetrics: state.getMetrics,
-    getPathStats: state.getPathStats,
+    getPathStats(path: string, method?: string) {
+      const exact = state.getPathStats([path], method);
+      if (exact || !finalConfig.groupByRoute) return exact;
+      const patterns = server.getRoutePatterns(path);
+      // An explicit template must never borrow a different template's data.
+      return patterns.includes(path) ? undefined : state.getPathStats(patterns, method);
+    },
     getTimeWindowStats: state.getTimeWindowStats,
     getRPS: state.getRPS,
     getStatusCodeDistribution: state.getStatusCodeDistribution,
     resetMonitoring: state.reset,
-  } as MonitoredServer;
+  }) as MonitoredServer;
 }
 
 /**

@@ -1,32 +1,23 @@
+import { stringResponse } from "./small-response";
 // src/response.ts
 
 import { VafastError } from "../middleware";
+
+function withContentType(headers: HeadersInit, type: string): Headers {
+  const result = new Headers(headers);
+  if (!result.has("content-type")) result.set("content-type", type);
+  return result;
+}
 
 /** 生成 JSON 响应 */
 export function json(
   data: unknown,
   status = 200,
-  headers: HeadersInit = {},
+  headers?: HeadersInit,
 ): Response {
-  const body = JSON.stringify(data);
-
-  // 优化：只在有自定义 headers 时才创建 Headers 对象
-  if (Object.keys(headers).length === 0) {
-    return new Response(body, {
-      status,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
-
-  // 有自定义 headers 时才创建 Headers 对象
-  const h = new Headers({
-    "Content-Type": "application/json",
-    ...headers,
-  });
-
-  return new Response(body, {
+  return stringResponse(JSON.stringify(data), {
     status,
-    headers: h,
+    headers: headers ? withContentType(headers, "application/json") : JSON_HEADERS,
   });
 }
 
@@ -45,15 +36,15 @@ export function mapResponse(response: unknown): Response {
   // 使用 constructor.name 进行类型判断（比 instanceof 更快）
   switch (response?.constructor?.name) {
     case "String":
-      return new Response(response as string, { headers: TEXT_HEADERS });
+      return stringResponse(response as string, { headers: TEXT_HEADERS });
 
     case "Object":
     case "Array":
-      return new Response(JSON.stringify(response), { headers: JSON_HEADERS });
+      return stringResponse(JSON.stringify(response), { headers: JSON_HEADERS });
 
     case "Number":
     case "Boolean":
-      return new Response(String(response), { headers: TEXT_HEADERS });
+      return stringResponse(String(response), { headers: TEXT_HEADERS });
 
     case undefined:
       // null 或 undefined
@@ -77,7 +68,7 @@ export function mapResponse(response: unknown): Response {
         return response.then(mapResponse) as unknown as Response;
       }
       // 其他情况使用 JSON 序列化
-      return new Response(JSON.stringify(response), { headers: JSON_HEADERS });
+      return stringResponse(JSON.stringify(response), { headers: JSON_HEADERS });
   }
 }
 
@@ -97,12 +88,9 @@ export function text(
   status = 200,
   headers: HeadersInit = {},
 ): Response {
-  const h = new Headers({
-    "Content-Type": "text/plain; charset=utf-8",
-    ...headers,
-  });
+  const h = withContentType(headers, "text/plain; charset=utf-8");
 
-  return new Response(content, {
+  return stringResponse(content, {
     status,
     headers: h,
   });
@@ -114,12 +102,9 @@ export function html(
   status = 200,
   headers: HeadersInit = {},
 ): Response {
-  const h = new Headers({
-    "Content-Type": "text/html; charset=utf-8",
-    ...headers,
-  });
+  const h = withContentType(headers, "text/html; charset=utf-8");
 
-  return new Response(content, {
+  return stringResponse(content, {
     status,
     headers: h,
   });
@@ -139,10 +124,7 @@ export function stream(
   status = 200,
   headers: HeadersInit = {},
 ): Response {
-  const h = new Headers({
-    "Content-Type": "application/octet-stream",
-    ...headers,
-  });
+  const h = withContentType(headers, "application/octet-stream");
 
   return new Response(stream, {
     status,

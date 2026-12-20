@@ -1,11 +1,10 @@
 // src/middleware.ts
 
+import { responseHandlers } from "./utils/response-handlers";
 import { json, mapResponse } from "./utils/response";
 
 import type { Handler, Middleware } from "./types";
-import {
-  isValidationFailedError,
-} from "./utils/validators/validation-errors";
+import { isValidationFailedError } from "./utils/validators/validation-errors";
 
 /**
  * 全局 Symbol 标识 VafastError
@@ -69,26 +68,39 @@ export function composeMiddleware(
   middleware: Middleware[],
   finalHandler: Handler,
 ): (req: Request) => Promise<Response> {
-  return function composedHandler(req: Request): Promise<Response> {
-    let i = -1;
+  // 编译时决定是否需要通用映射，避免为已标准化的响应多创建一个 Promise。
+  type Step = (req: Request) => Promise<Response>;
+  let chain: Step = responseHandlers.has(finalHandler)
+    ? (req) => Promise.resolve(finalHandler(req))
+    : (req) => Promise.resolve(finalHandler(req)).then(mapResponse);
 
-    const dispatch = (index: number): Promise<Response> => {
-      if (index <= i)
-        return Promise.reject(new Error("next() called multiple times"));
-      i = index;
-
-      // 中间件阶段
-      if (index < middleware.length) {
-        const mw = middleware[index];
-        return Promise.resolve(mw(req, () => dispatch(index + 1)));
-      }
-
-      // 最终 handler - 使用 mapResponse 转换返回值
-      return Promise.resolve(finalHandler(req)).then(mapResponse);
-    };
-
-    return dispatch(0);
-  };
+  // 从内向外构建，next 只能在当前请求、当前层调用一次。
+  for (let i = middleware.length - 1; i >= 0; i--) {
+    const mw = middleware[i];
+    const downstream = chain;
+    if (mw === errorHandler) {
+      chain = (req) => {
+        try {
+          return downstream(req).catch(errorResponse);
+        } catch (error) {
+          return Promise.resolve(errorResponse(error));
+        }
+      };
+    } else {
+      chain = (req) => {
+        let called = false;
+        return Promise.resolve(
+          mw(req, () => {
+            if (called)
+              return Promise.reject(new Error("next() called multiple times"));
+            called = true;
+            return downstream(req);
+          }),
+        );
+      };
+    }
+  }
+  return chain;
 }
 
 /**
@@ -97,36 +109,38 @@ export function composeMiddleware(
  * 捕获后续中间件和 handler 抛出的所有错误，转换为标准 JSON 响应。
  * 由 Server 自动注入到全局中间件之后、路由中间件之前。
  */
-export const errorHandler: Middleware = async (req, next) => {
+export const errorHandler: Middleware = async (_req, next) => {
   try {
     return await next();
   } catch (err) {
-    if (!isValidationFailedError(err)) {
-      console.error("未处理的错误:", err);
-    }
-
-    if (isValidationFailedError(err)) {
-      return json(
-        {
-          code: err.code,
-          message: err.message,
-          details: err.details,
-        },
-        err.status,
-      );
-    }
-
-    // 使用 Symbol.for() 跨包安全识别 VafastError
-    if (isVafastError(err)) {
-      return json(
-        {
-          code: err.code,
-          message: err.expose ? err.message : "发生了一个错误",
-        },
-        err.status,
-      );
-    }
-
-    return json({ code: 500, message: "出现了一些问题" }, 500);
+    return errorResponse(err);
   }
 };
+
+function errorResponse(err: unknown): Response {
+  if (isValidationFailedError(err)) {
+    return json(
+      {
+        code: err.code,
+        message: err.message,
+        details: err.details,
+      },
+      err.status,
+    );
+  }
+
+  // 使用 Symbol.for() 跨包安全识别 VafastError
+  if (isVafastError(err)) {
+    if (err.status >= 500) console.error("服务器错误:", err);
+    return json(
+      {
+        code: err.code,
+        message: err.expose ? err.message : "发生了一个错误",
+      },
+      err.status,
+    );
+  }
+
+  console.error("未处理的错误:", err);
+  return json({ code: 500, message: "出现了一些问题" }, 500);
+}

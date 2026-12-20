@@ -1,11 +1,11 @@
 {
   "name": "vafast",
-  "version": "0.8.5",
+  "version": "0.9.0",
   "description": "极简结构化Web框架，支持 Bun 和 Node.js。Go风格，函数优先。",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vafast/vafast.git"
+    "url": "git+https://github.com/vafast/vafast.git"
   },
   "homepage": "https://github.com/vafast/vafast#readme",
   "bugs": {
@@ -13,24 +13,38 @@
   },
   "exports": {
     ".": {
+      "workerd": "./dist/web/index.mjs",
+      "edge-light": "./dist/web/index.mjs",
+      "deno": "./dist/web/index.mjs",
+      "worker": "./dist/web/index.mjs",
+      "browser": "./dist/web/index.mjs",
       "types": "./dist/index.d.mts",
-      "import": "./dist/index.mjs",
+      "bun": "./dist/index.bun.mjs",
+      "node": "./dist/index.node.mjs",
       "default": "./dist/index.mjs"
     },
     "./mod": {
+      "workerd": "./dist/web/index.mjs",
+      "edge-light": "./dist/web/index.mjs",
+      "deno": "./dist/web/index.mjs",
+      "worker": "./dist/web/index.mjs",
+      "browser": "./dist/web/index.mjs",
       "types": "./dist/index.d.mts",
-      "import": "./dist/index.mjs",
+      "bun": "./dist/index.bun.mjs",
+      "node": "./dist/index.node.mjs",
       "default": "./dist/index.mjs"
     },
     "./node-server": {
       "types": "./dist/node-server/index.d.mts",
-      "import": "./dist/node-server/index.mjs",
       "default": "./dist/node-server/index.mjs"
     },
     "./monitoring": {
       "types": "./dist/monitoring/index.d.mts",
-      "import": "./dist/monitoring/index.mjs",
       "default": "./dist/monitoring/index.mjs"
+    },
+    "./web": {
+      "types": "./dist/web/index.d.mts",
+      "default": "./dist/web/index.mjs"
     }
   },
   "types": "./dist/index.d.mts",
@@ -39,8 +53,14 @@
     "build": "tsdown",
     "dev": "npx tsx watch example/index.ts",
     "test": "vitest run",
-    "type-check": "tsc --noEmit",
-    "release": "npm run type-check && npm run build && npm run test && npx bumpp"
+    "test:bun": "bun --bun vitest run && bun test ./tests/runtime/adapter.test.mjs ./tests/runtime/exports.test.mjs ./tests/runtime/web.test.mjs",
+    "test:package": "tsc --strict --noEmit --skipLibCheck --module NodeNext --target ES2023 tests/runtime/consumer.mts && tsc -p tests/runtime/tsconfig.web.json && node --expose-gc --test tests/runtime/adapter.test.mjs tests/runtime/exports.test.mjs ./tests/runtime/web.test.mjs",
+    "type-check": "tsc --noEmit && tsc -p tsconfig.tests.json",
+    "bench": "node benchmarks/run.mjs",
+    "bench:bun": "bun benchmarks/run.mjs",
+    "bench:check": "tsc -p benchmarks && node benchmarks/run.mjs --check && bun benchmarks/run.mjs --check",
+    "bench:http": "node benchmarks/macro/serve-regression.mjs",
+    "release": "node .github/release.mjs tag"
   },
   "keywords": [
     "bun",

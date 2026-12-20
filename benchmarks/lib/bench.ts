@@ -83,8 +83,8 @@ function calculateStats(values: number[]): {
     n % 2 === 0
       ? (sorted[n / 2 - 1] + sorted[n / 2]) / 2
       : sorted[Math.floor(n / 2)];
-  const p95 = sorted[Math.floor(n * 0.95)];
-  const p99 = sorted[Math.floor(n * 0.99)];
+  const p95 = sorted[Math.ceil(n * 0.95) - 1];
+  const p99 = sorted[Math.ceil(n * 0.99) - 1];
 
   // 标准差
   const squaredDiffs = values.map((v) => Math.pow(v - mean, 2));
@@ -115,7 +115,9 @@ export async function bench(
     warmup = DEFAULT_CONFIG.warmup,
     iterations = DEFAULT_CONFIG.iterations,
     rounds = DEFAULT_CONFIG.rounds,
-  } = config;
+  } = process.env.BENCH_SMOKE === "1"
+    ? { ...config, warmup: 1, iterations: 2, rounds: 1 }
+    : config;
 
   // 预热阶段
   for (let i = 0; i < warmup; i++) {
@@ -181,7 +183,9 @@ export function benchSync(config: BenchConfig, fn: () => void): BenchResult {
     warmup = DEFAULT_CONFIG.warmup,
     iterations = DEFAULT_CONFIG.iterations,
     rounds = DEFAULT_CONFIG.rounds,
-  } = config;
+  } = process.env.BENCH_SMOKE === "1"
+    ? { ...config, warmup: 1, iterations: 2, rounds: 1 }
+    : config;
 
   // 预热阶段
   for (let i = 0; i < warmup; i++) {
@@ -346,30 +350,16 @@ export class BenchSuite {
     console.log(`🏁 ${this.name}`);
     console.log(`${"=".repeat(50)}`);
 
-    // 按性能排序
-    const sorted = [...this.results].sort(
-      (a, b) => b.opsPerSec.mean - a.opsPerSec.mean,
-    );
-
-    sorted.forEach((result, index) => {
-      const medal =
-        index === 0 ? "🥇" : index === 1 ? "🥈" : index === 2 ? "🥉" : "  ";
-      console.log(`\n${medal} #${index + 1} ${result.name}`);
+    for (const result of this.results) {
       console.log(
-        `   ops/sec: ${formatNumber(result.opsPerSec.mean)} (±${((result.opsPerSec.stdDev / result.opsPerSec.mean) * 100).toFixed(1)}%)`,
+        result.name,
+        formatNumber(result.opsPerSec.median),
+        "ops/s",
+        formatNs(result.nsPerOp.median),
+        "/op (median)",
       );
-      console.log(`   ns/op: ${formatNs(result.nsPerOp.mean)}`);
-    });
-
-    // 对比第一名和最后一名
-    if (sorted.length >= 2) {
-      const fastest = sorted[0];
-      const slowest = sorted[sorted.length - 1];
-      const ratio = fastest.opsPerSec.mean / slowest.opsPerSec.mean;
-      console.log(`\n📈 最快 vs 最慢: ${ratio.toFixed(2)}x`);
     }
   }
-
   /**
    * 获取结果
    */
