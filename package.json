@@ -60,6 +60,7 @@
     "bench:bun": "bun benchmarks/run.mjs",
     "bench:check": "tsc -p benchmarks && node benchmarks/run.mjs --check && bun benchmarks/run.mjs --check",
     "bench:http": "node benchmarks/macro/serve-regression.mjs",
+    "version": "node .github/release.mjs version",
     "release": "node .github/release.mjs tag"
   },
   "keywords": [
